@@ -9,6 +9,7 @@ Subcommands:
   - `steamos-tune setup [host]`: turnkey idempotent stack bootstrapper
   - `steamos-tune optimize [host]`: backup-first MAKO profile & per-game config optimizer
   - `steamos-tune update [host]`: incremental stack updater
+  - `steamos-tune live [host]`: read-only live telemetry, runtime proof & bottleneck HUD
 """
 
 from __future__ import annotations
@@ -33,11 +34,12 @@ from typing import Any
 
 from . import __version__
 from .hardware import HardwareProfile, resolve_hardware_profile
+from .live import DEFAULT_SAMPLE_SEC, parse_sample_seconds, run_live
 from .optimizer import parse_optimize_only, run_optimize
 from .provisioner import parse_setup_only, run_setup
 from .updater import _extract_ge_token, _norm_ver, apply_updates
 
-SUBCOMMANDS = ("audit", "setup", "optimize", "update")
+SUBCOMMANDS = ("audit", "setup", "optimize", "update", "live")
 
 UPSTREAM_REPOS: dict[str, tuple[str, str]] = {
     "mako": ("eugeniosegala/MAKO", "MAKO"),
@@ -2779,6 +2781,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_upd.add_argument("--no-root", action="store_true", help="Run user-space updates and stage ~/.local/share/steamos-tune/update_root.sh without prompting for sudo")
     p_upd.add_argument("--json", dest="as_json", action="store_true", help="Emit dry-run update plan as JSON")
 
+    # 5. `live`
+    p_live = sub.add_parser(
+        "live",
+        help="Read-only live telemetry HUD: Gamescope Hz/cap, active game runtime proof (NTSYNC, MAKO, FSR4), APU clocks/power, CPU hogs & bottleneck verdict",
+    )
+    _add_ssh_args(p_live)
+    p_live.add_argument(
+        "--sample",
+        type=parse_sample_seconds,
+        default=DEFAULT_SAMPLE_SEC,
+        metavar="SECONDS",
+        help=f"Sampling window for CPU/GPU/thread/hog telemetry, 0-30 seconds (default: {DEFAULT_SAMPLE_SEC}; 0 = instant snapshot)",
+    )
+    p_live.add_argument("--json", dest="as_json", action="store_true", help="Output live telemetry + verdict as JSON (secrets redacted)")
+    p_live.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also honors NO_COLOR)")
+
     args = top.parse_args(raw)
 
     # Eagerly validate `--only` and `-o` / `--out` before opening any SSH connections
@@ -2833,6 +2851,20 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parse_args(argv)
     cmd = args.command
+
+    # Read-only live HUD uses its own lightweight collector (single SSH round trip)
+    if cmd == "live":
+        return run_live(
+            host=args.host,
+            key=args.key,
+            known_hosts=args.known_hosts,
+            port=args.port,
+            timeout=args.timeout,
+            batch_mode=args.batch,
+            sample=args.sample,
+            as_json=args.as_json,
+            no_color=args.no_color,
+        )
 
     # Fast single-SSH path for `optimize --list-backups` and `optimize --rollback`
     if cmd == "optimize" and (args.list_backups or args.rollback):
