@@ -680,10 +680,24 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertEqual(shortcuts[0]["rungameid"], expected_rungameid)
         self.assertEqual(shortcuts[0]["name"], "Cyberpunk 2077 (Heroic)")
 
-        # Valid env-before-wrapper and explicit `env` after wrapper must NOT false-positive
+        # Valid env-before-wrapper and explicit `env` (including GNU `env` options with separate operands) must NOT false-positive
         self.assertIsNone(cli.detect_env_after_wrapper('WINEDLLOVERRIDES="dxgi=n,b" ~/.local/bin/mako-run %command%'))
         self.assertIsNone(cli.detect_env_after_wrapper('gamescope -W 1280 -H 800 -- env WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('~/.local/bin/mako-run env -u LD_PRELOAD WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -C /tmp -u FOO BAR=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -iu LD_PRELOAD -uFOO --unset=BAR --chdir /tmp BAZ=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -- FOO=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env --ignore-signal PIPE FOO=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env --ignore-signal FOO=1 %command%'))
         self.assertIsNotNone(cli.detect_env_after_wrapper('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertEqual(
+            cli.detect_env_after_wrapper('mako-run env -u LD_PRELOAD mywrapper BAR=1 %command%'),
+            ("mako-run", ["BAR=..."]),
+        )
+        self.assertEqual(
+            cli.detect_env_after_wrapper('mako-run env -- -subwrapper BAR=1 %command%'),
+            ("mako-run", ["BAR=..."]),
+        )
 
         d_sc = copy.deepcopy(self.deck_data)
         d_sc["games"]["shortcuts"] = shortcuts

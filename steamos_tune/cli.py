@@ -1458,6 +1458,9 @@ def _proton_major(name: str) -> int | None:
 
 _KNOWN_LAUNCH_WRAPPERS = {"lsfg", "mako-run", "mangohud", "gamescope", "gamemoderun"}
 _ENV_ASSIGN_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=")
+_ENV_SHORT_ARG_OPTS = {"a", "u", "C", "S"}
+_ENV_REQ_LONG_OPTS = {"--unset", "--chdir", "--split-string", "--argv0"}
+_ENV_OPT_SIG_LONG_OPTS = {"--default-signal", "--ignore-signal", "--block-signal"}
 
 
 def classify_kernel_journal_probe(
@@ -1879,22 +1882,60 @@ def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | Non
 
     seen_wrapper: str | None = None
     in_env_cmd = False
+    env_opts_open = False
+    env_expect_arg: str | None = None
     bad_vars: list[str] = []
 
     for tok in toks:
         if tok == "%command%":
             break
+        if in_env_cmd and env_expect_arg == "req":
+            env_expect_arg = None
+            continue
+        if in_env_cmd and env_expect_arg == "sig":
+            env_expect_arg = None
+            if re.fullmatch(r"[A-Z0-9_,]+", tok):
+                continue
+
         base = os.path.basename(tok.replace("\\", "/")).lower()
         if base == "env":
             in_env_cmd = True
+            env_opts_open = True
+            env_expect_arg = None
             continue
+
+        if in_env_cmd and env_opts_open and tok.startswith("-"):
+            if tok == "--":
+                env_opts_open = False
+                continue
+            if tok == "-":
+                continue
+            if tok.startswith("--"):
+                if "=" in tok:
+                    continue
+                if tok in _ENV_REQ_LONG_OPTS:
+                    env_expect_arg = "req"
+                elif tok in _ENV_OPT_SIG_LONG_OPTS:
+                    env_expect_arg = "sig"
+                continue
+            for idx, ch in enumerate(tok[1:]):
+                if ch in _ENV_SHORT_ARG_OPTS:
+                    if idx == len(tok) - 2:
+                        env_expect_arg = "req"
+                    break
+            continue
+
         if _ENV_ASSIGN_RE.match(tok):
-            if seen_wrapper is not None and not in_env_cmd:
+            if in_env_cmd:
+                env_opts_open = False
+            elif seen_wrapper is not None:
                 bad_vars.append(tok.split("=", 1)[0] + "=...")
             continue
-        # Non-assignment token ends any `env VAR=val ...` prefix chain
-        if not tok.startswith("-"):
-            in_env_cmd = False
+
+        # Any non-assignment command token ends the `env [OPTION]... [NAME=VALUE]...` prefix
+        in_env_cmd = False
+        env_opts_open = False
+        env_expect_arg = None
         if base in _KNOWN_LAUNCH_WRAPPERS and seen_wrapper is None:
             seen_wrapper = tok
 
