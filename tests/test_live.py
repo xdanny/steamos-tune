@@ -246,6 +246,29 @@ class TestLiveParsers(unittest.TestCase):
         self.assertEqual(hogs[1], {"comm": "steamwebhelper", "cpu_pct": 3.5, "procs": 2, "known": True})
         self.assertTrue(all(h["known"] for h in hogs))
 
+    def test_mako_runtime_state_pid_matching_rejects_substring_and_conflicting_pids(self) -> None:
+        sel = live.select_mako_runtime_state
+        rs = "/home/deck/.config/mako-render/runtime-state/"
+        unrelated = (rs + "35380.json", 2000.0, {"pid": 35380, "frame_generation_active": True})
+        real = (rs + "3538.json", 1000.0, {"pid": 3538, "frame_generation_active": False})
+        # Codex P2 regression: game PID 3538 must never match the newer unrelated 35380.json
+        self.assertEqual(sel([unrelated, real], 3538), (rs + "3538.json", "pid"))
+        self.assertEqual(sel([unrelated, real], "3538"), (rs + "3538.json", "pid"))
+        # JSON pid wins even when the filename carries no pid
+        self.assertEqual(sel([unrelated, (rs + "state-a.json", 10.0, {"pid": "3538"})], 3538), (rs + "state-a.json", "pid"))
+        # Filename token match requires digit boundaries and no conflicting JSON pid
+        tok = (rs + "mako-3538-vk.json", 500.0, {"frame_generation_active": True})
+        sub_only = (rs + "35380.json", 3000.0, {"frame_generation_active": True})
+        self.assertEqual(sel([sub_only, tok], 3538), (rs + "mako-3538-vk.json", "filename"))
+        liar = (rs + "3538.json", 4000.0, {"pid": 9999})
+        self.assertEqual(sel([liar, tok], 3538), (rs + "mako-3538-vk.json", "filename"))
+        # Newest fallback skips files that declare another pid; nothing eligible -> (None, None)
+        anon_old = (rs + "current.json", 100.0, {})
+        self.assertEqual(sel([unrelated, liar, anon_old], 3538), (rs + "current.json", "newest"))
+        self.assertEqual(sel([unrelated, liar], 3538), (None, None))
+        self.assertEqual(sel([], 3538), (None, None))
+        self.assertEqual(sel([(rs + "broken.json", 50.0, None)], 3538), (rs + "broken.json", "newest"))
+
 
 class TestLiveVerdict(unittest.TestCase):
     def test_idle_when_no_game_still_reports_hogs(self) -> None:
@@ -383,6 +406,9 @@ class TestLiveCliAndCollector(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             game_dir = Path(tmp) / "Fake Game" / "bin"
             game_dir.mkdir(parents=True)
+            fake_home = Path(tmp) / "home"
+            rs_dir = fake_home / ".config" / "mako-render" / "runtime-state"
+            rs_dir.mkdir(parents=True)
             (game_dir / "OptiScaler.log").write_text(
                 "[info] HLX-FSR-4 INT8 Lite\n[info] Render Resolution: 960x600\n", encoding="utf-8"
             )
@@ -395,6 +421,17 @@ class TestLiveCliAndCollector(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
             )
             try:
+                # Real state for the game pid (older) + unrelated newer state whose name contains the pid as a substring
+                real_state = rs_dir / f"{proc.pid}.json"
+                real_state.write_text(
+                    json.dumps({"pid": proc.pid, "frame_generation_active": False, "applied": {"name": "Fake-Game"}}),
+                    encoding="utf-8",
+                )
+                os.utime(real_state, (time.time() - 60, time.time() - 60))
+                (rs_dir / f"{proc.pid}0.json").write_text(
+                    json.dumps({"pid": proc.pid * 10, "frame_generation_active": True, "applied": {"name": "Other"}}),
+                    encoding="utf-8",
+                )
                 time.sleep(0.2)
                 res = subprocess.run(
                     [sys.executable, "-", "--sample", "1"],
@@ -402,6 +439,7 @@ class TestLiveCliAndCollector(unittest.TestCase):
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    env={**os.environ, "HOME": str(fake_home)},
                 )
             finally:
                 proc.kill()
@@ -418,6 +456,11 @@ class TestLiveCliAndCollector(unittest.TestCase):
         self.assertIs(game["ntsync_active"], False)
         self.assertTrue(game["upscaler_log"]["hlx_fsr4"])
         self.assertEqual(game["upscaler_log"]["render_resolution"], "960x600")
+        mrt = game["mako_runtime"]
+        self.assertIsNotNone(mrt)
+        self.assertEqual((mrt["file"], mrt["matched_by"]), (f"~/.config/mako-render/runtime-state/{proc.pid}.json", "pid"))
+        self.assertIs(mrt["frame_generation_active"], False)
+        self.assertEqual(mrt["profile"], "Fake-Game")
         self.assertNotIn("token", json.dumps(data["decky"]).lower())
         self.assertIn(live.classify_live_verdict(data)["verdict"], live.LIVE_VERDICTS)
 

@@ -326,6 +326,36 @@ def aggregate_cpu_hogs(rows, min_pct=3.0, limit=6):
     ]
     hogs.sort(key=lambda h: (-h["cpu_pct"], h["comm"]))
     return hogs[:limit]
+
+
+def _declared_pid(obj):
+    if not isinstance(obj, dict) or obj.get("pid") in (None, ""):
+        return None
+    return str(obj.get("pid")).strip()
+
+
+def select_mako_runtime_state(entries, game_pid):
+    """
+    Pick the MAKO runtime-state JSON belonging to `game_pid` from (path, mtime, json_obj) entries.
+
+    Order: explicit JSON `pid == game_pid` -> filename containing the complete digit-bounded PID
+    token (rejected when the JSON declares a different pid) -> newest file that does not declare a
+    different pid. Returns (path, matched_by) or (None, None).
+    """
+    pid_s = str(game_pid)
+    ordered = sorted(entries or [], key=lambda e: -(e[1] or 0.0))
+    for path, _mtime, obj in ordered:
+        if _declared_pid(obj) == pid_s:
+            return path, "pid"
+    token_re = re.compile(r"(?<!\d)" + re.escape(pid_s) + r"(?!\d)")
+    for path, _mtime, obj in ordered:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if token_re.search(stem) and _declared_pid(obj) is None:
+            return path, "filename"
+    for path, _mtime, obj in ordered:
+        if _declared_pid(obj) is None:
+            return path, "newest"
+    return None, None
 '''
 
 exec(compile(_LIVE_HELPERS_SRC, "<steamos_tune.live helpers>", "exec", dont_inherit=True), globals())
@@ -385,6 +415,13 @@ def read_int(path):
     try:
         return int(t.strip()) if t else None
     except ValueError:
+        return None
+
+
+def safe_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
         return None
 
 
@@ -740,32 +777,23 @@ if game_pid:
 
         mako_rt = None
         rs_files = glob.glob(str(HOME / ".config/mako-render/runtime-state/*.json"))
-        if rs_files:
-            chosen, matched_by = None, None
-            for f in rs_files:
-                if str(game_pid) in os.path.basename(f):
-                    chosen, matched_by = f, "pid"
-                    break
-            if not chosen:
-                for f in rs_files:
-                    try:
-                        j = json.loads(read_text(f, 262144) or "{}")
-                    except ValueError:
-                        continue
-                    if isinstance(j, dict) and str(j.get("pid")) == str(game_pid):
-                        chosen, matched_by = f, "pid"
-                        break
-            if not chosen:
-                chosen, matched_by = max(rs_files, key=lambda f: os.path.getmtime(f)), "newest"
+        rs_entries = []
+        rs_stamped = [(f, safe_mtime(f)) for f in rs_files]
+        for f, mtime in sorted([e for e in rs_stamped if e[1] is not None], key=lambda e: -e[1])[:64]:
             try:
-                j = json.loads(read_text(chosen, 262144) or "{}")
+                obj = json.loads(read_text(f, 262144) or "{}")
             except ValueError:
-                j = {}
+                obj = None
+            rs_entries.append((f, mtime, obj if isinstance(obj, dict) else None))
+        chosen, matched_by = select_mako_runtime_state(rs_entries, game_pid)
+        if chosen:
+            j = next((e[2] for e in rs_entries if e[0] == chosen), None) or {}
+            chosen_mtime = next((e[1] for e in rs_entries if e[0] == chosen), None)
             applied = j.get("applied") if isinstance(j.get("applied"), dict) else {}
             mako_rt = {
                 "file": tilde(chosen),
                 "matched_by": matched_by,
-                "age_sec": round(time.time() - os.path.getmtime(chosen), 1),
+                "age_sec": round(time.time() - chosen_mtime, 1) if chosen_mtime is not None else None,
                 "profile": applied.get("name"),
                 "frame_generation_active": j.get("frame_generation_active"),
                 "model": applied.get("frame_generation_model"),
@@ -781,7 +809,8 @@ if game_pid:
                     tail = read_tail(lp, 262144) or ""
                     up_log = scan_upscaler_log(tail)
                     up_log["file"] = tilde(lp)
-                    up_log["age_sec"] = round(time.time() - os.path.getmtime(lp), 1)
+                    lp_mtime = safe_mtime(lp)
+                    up_log["age_sec"] = round(time.time() - lp_mtime, 1) if lp_mtime is not None else None
                     break
 
         game = {
