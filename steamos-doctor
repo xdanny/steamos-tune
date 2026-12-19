@@ -1,0 +1,31 @@
+#!/bin/sh
+# Cross-platform POSIX launcher for steamos-doctor (Linux, macOS, WSL).
+set -eu
+
+# Resolve symlinks portably so linking into ~/.local/bin works cleanly
+TARGET="$0"
+while [ -L "$TARGET" ]; do
+    LINK=$(readlink "$TARGET")
+    case "$LINK" in
+        /*) TARGET="$LINK" ;;
+        *)  TARGET="$(dirname -- "$TARGET")/$LINK" ;;
+    esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$TARGET")" && pwd)
+
+PY=""
+for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+            PY="$cand"
+            break
+        fi
+    fi
+done
+
+if [ -z "$PY" ]; then
+    printf 'Error: Python 3.9+ is required to run steamos-doctor.\n' >&2
+    exit 2
+fi
+
+PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m steamos_doctor "$@"

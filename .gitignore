@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+report.md
+report.json
+.env
+demo/node_modules/
+
+demo/out/*.mp4
+demo/out/snapshots/*.png
+demo/.hyperframes/

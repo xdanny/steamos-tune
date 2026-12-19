@@ -1,0 +1,331 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Inter", sans-serif;
+    }
+
+    #s1-stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 96px 140px;
+    }
+
+    #s1-inner {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      max-width: 1460px;
+      width: 100%;
+    }
+
+    #s1-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 26px;
+      border-radius: 999px;
+      background: rgba(34, 211, 238, 0.09);
+      border: 1px solid rgba(34, 211, 238, 0.34);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      color: #67e8f9;
+      margin-bottom: 34px;
+    }
+
+    #s1-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #22d3ee;
+      box-shadow: 0 0 14px #22d3ee;
+    }
+
+    #s1-brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 30px;
+      margin-bottom: 34px;
+    }
+
+    #s1-emblem {
+      width: 108px;
+      height: 108px;
+      border-radius: 26px;
+      background: linear-gradient(145deg, rgba(17, 27, 46, 0.96) 0%, rgba(10, 17, 30, 0.98) 100%);
+      border: 1.5px solid rgba(34, 211, 238, 0.42);
+      box-shadow:
+        0 20px 50px rgba(0, 0, 0, 0.55),
+        0 0 36px rgba(34, 211, 238, 0.18),
+        inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    #s1-svg-ring {
+      stroke-dasharray: 100 120;
+      stroke-dashoffset: 110;
+    }
+
+    #s1-svg-pulse {
+      stroke-dasharray: 100 120;
+      stroke-dashoffset: 110;
+    }
+
+    #s1-title {
+      font-family: "Outfit", "Inter", sans-serif;
+      font-size: 122px;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 1.02;
+      display: flex;
+      align-items: baseline;
+    }
+
+    #s1-word-left {
+      color: #f8fafc;
+    }
+
+    #s1-word-right {
+      background: linear-gradient(95deg, #22d3ee 0%, #2dd4bf 62%, #34d399 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    #s1-rule {
+      width: 440px;
+      height: 3px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, transparent 0%, #22d3ee 32%, #2dd4bf 68%, transparent 100%);
+      margin-bottom: 42px;
+      transform-origin: center center;
+    }
+
+    #s1-subtitle {
+      font-family: "Inter", sans-serif;
+      font-size: 40px;
+      font-weight: 500;
+      line-height: 1.38;
+      letter-spacing: -0.015em;
+      color: #cbd5e1;
+      max-width: 1240px;
+      margin-bottom: 52px;
+    }
+
+    .s1-sub-chunk {
+      display: inline-block;
+    }
+
+    .s1-highlight {
+      color: #f8fafc;
+      font-weight: 600;
+    }
+
+    #s1-pills {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 28px;
+    }
+
+    .s1-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      padding: 18px 34px;
+      border-radius: 16px;
+      background: rgba(12, 19, 32, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      box-shadow:
+        0 14px 36px rgba(0, 0, 0, 0.45),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+    }
+
+    #s1-pill-deps {
+      border-color: rgba(34, 211, 238, 0.42);
+    }
+
+    #s1-pill-ro {
+      border-color: rgba(45, 212, 191, 0.44);
+    }
+
+    .s1-pill-badge {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+    }
+
+    .s1-badge-cyan {
+      background: #22d3ee;
+      box-shadow: 0 0 12px rgba(34, 211, 238, 0.9);
+    }
+
+    .s1-badge-teal {
+      background: #2dd4bf;
+      box-shadow: 0 0 12px rgba(45, 212, 191, 0.9);
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene1-hook" data-width="1920" data-height="1080">
+    <div id="s1-stage" class="clip" data-start="0" data-duration="4.2" data-track-index="0">
+      <div id="s1-inner">
+        <div id="s1-eyebrow">
+          <span id="s1-dot"></span>
+          <span>STEAMOS DIAGNOSTICS &amp; TELEMETRY CLI</span>
+        </div>
+
+        <div id="s1-brand-row">
+          <div id="s1-emblem" aria-hidden="true">
+            <svg width="68" height="68" viewBox="0 0 68 68" fill="none">
+              <rect
+                id="s1-svg-ring"
+                x="6"
+                y="6"
+                width="56"
+                height="56"
+                rx="14"
+                stroke="#22D3EE"
+                stroke-width="2.6"
+                pathLength="100"
+              />
+              <path
+                id="s1-svg-pulse"
+                d="M15 36H24L29 22L36 46L41 32H53"
+                stroke="#2DD4BF"
+                stroke-width="3.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                pathLength="100"
+              />
+            </svg>
+          </div>
+
+          <h1 id="s1-title">
+            <span id="s1-word-left">steamos</span><span id="s1-word-right">-doctor</span>
+          </h1>
+        </div>
+
+        <div id="s1-rule"></div>
+
+        <p id="s1-subtitle">
+          <span id="s1-sub-1" class="s1-sub-chunk"><span class="s1-highlight">One SSH command</span> to audit any</span>
+          <span id="s1-sub-2" class="s1-sub-chunk"><span class="s1-highlight">Steam Deck</span>, SteamOS handheld,</span>
+          <span id="s1-sub-3" class="s1-sub-chunk">or <span class="s1-highlight">Linux gaming rig.</span></span>
+        </p>
+
+        <div id="s1-pills">
+          <div id="s1-pill-deps" class="s1-pill">
+            <span class="s1-pill-badge s1-badge-cyan"></span>
+            <span>Zero dependencies</span>
+          </div>
+          <div id="s1-pill-ro" class="s1-pill">
+            <span class="s1-pill-badge s1-badge-teal"></span>
+            <span>Read-only</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    // Frame-0 thumbnail presence: hero wordmark + emblem visible at t=0, settling crisply
+    tl.fromTo(
+      "#s1-brand-row",
+      { scale: 1.05, y: 8 },
+      { scale: 1, y: 0, duration: 0.62, ease: "expo.out" },
+      0
+    );
+    tl.to(
+      "#s1-svg-ring",
+      { strokeDashoffset: 0, duration: 0.55, ease: "power2.out", autoRound: false },
+      0
+    );
+    tl.to(
+      "#s1-svg-pulse",
+      { strokeDashoffset: 0, duration: 0.52, ease: "power3.out", autoRound: false },
+      0.1
+    );
+
+    // Eyebrow arrives crisp
+    tl.fromTo(
+      "#s1-eyebrow",
+      { opacity: 0, y: -14, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.36, ease: "power4.out" },
+      0.06
+    );
+
+    // Horizon accent rule wipes outward from center
+    tl.fromTo(
+      "#s1-rule",
+      { scaleX: 0, opacity: 0 },
+      { scaleX: 1, opacity: 1, duration: 0.48, ease: "expo.out" },
+      0.16
+    );
+
+    // Staggered subtitle phrase blur-in (lands early so viewers get full ~3.6s read hold)
+    tl.fromTo(
+      "#s1-sub-1",
+      { opacity: 0, y: 12, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.32, ease: "power4.out" },
+      0.22
+    );
+    tl.fromTo(
+      "#s1-sub-2",
+      { opacity: 0, y: 12, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.32, ease: "power4.out" },
+      0.34
+    );
+    tl.fromTo(
+      "#s1-sub-3",
+      { opacity: 0, y: 12, filter: "blur(6px)" },
+      { opacity: 1, y: 0, filter: "blur(0px)", duration: 0.32, ease: "power4.out" },
+      0.46
+    );
+
+    // Feature pills settle in cleanly
+    tl.fromTo(
+      "#s1-pill-deps",
+      { opacity: 0, y: 20, scale: 0.94 },
+      { opacity: 1, y: 0, scale: 1, duration: 0.4, ease: "back.out(1.4)" },
+      0.78
+    );
+    tl.fromTo(
+      "#s1-pill-ro",
+      { opacity: 0, y: 20, scale: 0.94 },
+      { opacity: 1, y: 0, scale: 1, duration: 0.4, ease: "back.out(1.4)" },
+      0.92
+    );
+
+    // Coordinated clean exit before 4.2s boundary
+    tl.to(
+      "#s1-inner",
+      { opacity: 0, y: -32, scale: 0.97, filter: "blur(6px)", duration: 0.34, ease: "power3.in" },
+      3.80
+    );
+
+    window.__timelines = window.__timelines || {};
+    window.__timelines["scene1-hook"] = tl;
+    tl.seek(0);
+  </script>
+</template>

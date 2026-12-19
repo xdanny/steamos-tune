@@ -1,0 +1,300 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Inter", sans-serif;
+    }
+
+    #s4-stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 96px 140px;
+    }
+
+    #s4-inner {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      max-width: 1440px;
+      width: 100%;
+    }
+
+    #s4-lockup {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+      margin-bottom: 26px;
+    }
+
+    #s4-emblem {
+      width: 84px;
+      height: 84px;
+      border-radius: 22px;
+      background: linear-gradient(145deg, rgba(17, 27, 46, 0.96) 0%, rgba(10, 17, 30, 0.98) 100%);
+      border: 1.5px solid rgba(34, 211, 238, 0.45);
+      box-shadow:
+        0 18px 44px rgba(0, 0, 0, 0.55),
+        0 0 32px rgba(34, 211, 238, 0.22);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #s4-svg-ring {
+      stroke-dasharray: 100 120;
+      stroke-dashoffset: 110;
+    }
+
+    #s4-svg-pulse {
+      stroke-dasharray: 100 120;
+      stroke-dashoffset: 110;
+    }
+
+    #s4-wordmark {
+      font-family: "Outfit", "Inter", sans-serif;
+      font-size: 92px;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 1.02;
+    }
+
+    #s4-word-left {
+      color: #f8fafc;
+    }
+
+    #s4-word-right {
+      background: linear-gradient(95deg, #22d3ee 0%, #2dd4bf 62%, #34d399 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    #s4-tagline {
+      font-size: 32px;
+      font-weight: 500;
+      color: #94a3b8;
+      letter-spacing: -0.01em;
+      margin-bottom: 44px;
+    }
+
+    #s4-platforms {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 20px;
+      margin-bottom: 48px;
+    }
+
+    .s4-os-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 15px 30px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      box-shadow:
+        0 10px 28px rgba(0, 0, 0, 0.42),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 28px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+
+    .s4-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+    }
+
+    .s4-dot-cyan {
+      background: #22d3ee;
+      box-shadow: 0 0 10px rgba(34, 211, 238, 0.9);
+    }
+
+    .s4-dot-teal {
+      background: #2dd4bf;
+      box-shadow: 0 0 10px rgba(45, 212, 191, 0.9);
+    }
+
+    .s4-dot-emerald {
+      background: #34d399;
+      box-shadow: 0 0 10px rgba(52, 211, 153, 0.9);
+    }
+
+    .s4-dot-amber {
+      background: #fbbf24;
+      box-shadow: 0 0 10px rgba(251, 191, 36, 0.9);
+    }
+
+    #s4-cta-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 20px;
+      padding: 24px 44px;
+      border-radius: 20px;
+      background: linear-gradient(135deg, rgba(14, 26, 44, 0.96) 0%, rgba(10, 18, 32, 0.98) 100%);
+      border: 2px solid rgba(34, 211, 238, 0.56);
+      box-shadow:
+        0 24px 64px rgba(0, 0, 0, 0.65),
+        0 0 46px rgba(34, 211, 238, 0.2),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+
+    #s4-repo-url {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #f8fafc;
+    }
+
+    #s4-fade-curtain {
+      position: absolute;
+      inset: 0;
+      background: #030509;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 30;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene4-outro" data-width="1920" data-height="1080">
+    <div id="s4-stage" class="clip" data-start="0" data-duration="3.8" data-track-index="0">
+      <div id="s4-inner">
+        <div id="s4-lockup">
+          <div id="s4-emblem" aria-hidden="true">
+            <svg width="54" height="54" viewBox="0 0 68 68" fill="none">
+              <rect
+                id="s4-svg-ring"
+                x="6"
+                y="6"
+                width="56"
+                height="56"
+                rx="14"
+                stroke="#22D3EE"
+                stroke-width="2.8"
+                pathLength="100"
+              />
+              <path
+                id="s4-svg-pulse"
+                d="M15 36H24L29 22L36 46L41 32H53"
+                stroke="#2DD4BF"
+                stroke-width="3.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                pathLength="100"
+              />
+            </svg>
+          </div>
+          <div id="s4-wordmark">
+            <span id="s4-word-left">steamos</span><span id="s4-word-right">-doctor</span>
+          </div>
+        </div>
+
+        <p id="s4-tagline">Audit any SteamOS handheld or Linux gaming rig over SSH.</p>
+
+        <div id="s4-platforms">
+          <div id="s4-os-1" class="s4-os-pill">
+            <span class="s4-dot s4-dot-cyan"></span>
+            <span>Linux</span>
+          </div>
+          <div id="s4-os-2" class="s4-os-pill">
+            <span class="s4-dot s4-dot-teal"></span>
+            <span>macOS</span>
+          </div>
+          <div id="s4-os-3" class="s4-os-pill">
+            <span class="s4-dot s4-dot-emerald"></span>
+            <span>WSL</span>
+          </div>
+          <div id="s4-os-4" class="s4-os-pill">
+            <span class="s4-dot s4-dot-amber"></span>
+            <span>Windows</span>
+          </div>
+        </div>
+
+        <div id="s4-cta-box">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="#22D3EE" aria-hidden="true">
+            <path
+              d="M12 1.27a11 11 0 00-3.48 21.46c.55.09.73-.24.73-.53v-1.85c-3.03.66-3.67-1.45-3.67-1.45-.5-1.29-1.22-1.63-1.22-1.63-.99-.68.08-.67.08-.67 1.1.08 1.68 1.13 1.68 1.13.98 1.67 2.56 1.19 3.19.91.1-.71.38-1.19.69-1.46-2.42-.27-4.96-1.21-4.96-5.38 0-1.19.42-2.16 1.12-2.92-.11-.28-.49-1.39.11-2.89 0 0 .92-.29 3 1.12a10.4 10.4 0 015.46 0c2.08-1.41 3-1.12 3-1.12.6 1.5.22 2.61.11 2.89.7.76 1.12 1.73 1.12 2.92 0 4.18-2.55 5.11-4.98 5.37.39.34.74 1.01.74 2.04v3.02c0 .29.19.63.74.52A11 11 0 0012 1.27z"
+            />
+          </svg>
+          <span id="s4-repo-url" data-var-text="repoUrl">github.com/xdanny/steamos-doctor</span>
+        </div>
+      </div>
+
+      <div id="s4-fade-curtain" data-layout-ignore="true"></div>
+    </div>
+  </div>
+
+  <script>
+    const tl = gsap.timeline({ paused: true });
+
+    // Brand lockup entrance
+    tl.fromTo(
+      "#s4-lockup",
+      { opacity: 0, y: 24, scale: 0.94, filter: "blur(8px)" },
+      { opacity: 1, y: 0, scale: 1, filter: "blur(0px)", duration: 0.5, ease: "expo.out" },
+      0.06
+    );
+    tl.to(
+      "#s4-svg-ring",
+      { strokeDashoffset: 0, duration: 0.56, ease: "power2.out", autoRound: false },
+      0.12
+    );
+    tl.to(
+      "#s4-svg-pulse",
+      { strokeDashoffset: 0, duration: 0.52, ease: "power3.out", autoRound: false },
+      0.28
+    );
+
+    // Tagline reveal
+    tl.fromTo(
+      "#s4-tagline",
+      { opacity: 0, y: 14 },
+      { opacity: 1, y: 0, duration: 0.4, ease: "power4.out" },
+      0.38
+    );
+
+    // Cross-platform pills stagger
+    const pills = ["#s4-os-1", "#s4-os-2", "#s4-os-3", "#s4-os-4"];
+    pills.forEach((sel, idx) => {
+      tl.fromTo(
+        sel,
+        { opacity: 0, y: 20, scale: 0.9 },
+        { opacity: 1, y: 0, scale: 1, duration: 0.38, ease: "back.out(1.45)" },
+        0.64 + idx * 0.09
+      );
+    });
+
+    // GitHub CTA pill lands with authority
+    tl.fromTo(
+      "#s4-cta-box",
+      { opacity: 0, y: 24, scale: 0.94 },
+      { opacity: 1, y: 0, scale: 1, duration: 0.48, ease: "expo.out" },
+      1.12
+    );
+
+    // Hold cleanly through 3.30s, then crisp cinematic fade-out to OLED black
+    tl.fromTo(
+      "#s4-fade-curtain",
+      { opacity: 0 },
+      { opacity: 1, duration: 0.44, ease: "power2.inOut" },
+      3.30
+    );
+
+    window.__timelines = window.__timelines || {};
+    window.__timelines["scene4-outro"] = tl;
+    tl.seek(0);
+  </script>
+</template>
