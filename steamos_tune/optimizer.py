@@ -722,7 +722,7 @@ def execute_local_rollback(
 
     restored: list[str] = []
     for item in files:
-        orig = Path(item["original_path"])
+        orig = Path(item["original_path"]).resolve()
         src = bdir / item["backup_name"]
         if not src.is_file():
             raise RuntimeError(f"Backup payload missing: {src}")
@@ -892,21 +892,25 @@ def execute_local_optimize(
     manifest_files: list[dict[str, Any]] = []
     mako_conf_backup: Path | None = None
     mako_conf_target: Path | None = None
+    resolved_writes: list[tuple[Path, bytes]] = []
 
     for idx, (target_p, new_bytes, _diffs, cat) in enumerate(pending_writes):
-        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", target_p.name).strip("_")
+        # Resolve symlinks first so dotfile symlinks stay intact across optimize & rollback
+        real_target = target_p.resolve()
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", real_target.name).strip("_")
         bak_name = f"{idx:02d}_{safe_slug}.bak"
         bak_file = bdir / bak_name
-        shutil.copy2(target_p, bak_file)
-        st_mode = target_p.stat().st_mode & 0o777
+        shutil.copy2(real_target, bak_file)
+        st_mode = real_target.stat().st_mode & 0o777
         manifest_files.append({
-            "original_path": str(target_p.resolve()),
+            "original_path": str(real_target),
             "backup_name": bak_name,
             "mode": st_mode,
         })
+        resolved_writes.append((real_target, new_bytes))
         if cat == "mako-profiles":
             mako_conf_backup = bak_file
-            mako_conf_target = target_p
+            mako_conf_target = real_target
 
     (bdir / "manifest.json").write_text(
         json.dumps(
@@ -921,12 +925,12 @@ def execute_local_optimize(
         encoding="utf-8",
     )
 
-    # Atomically write all updates
-    for target_p, new_bytes, _diffs, _cat in pending_writes:
-        tmp_p = target_p.with_name(target_p.name + ".steamos_tune.tmp")
+    # Atomically write all updates in each resolved target's parent directory (preserves symlinks!)
+    for real_target, new_bytes in resolved_writes:
+        tmp_p = real_target.with_name(real_target.name + ".steamos_tune.tmp")
         tmp_p.write_bytes(new_bytes)
-        shutil.copymode(target_p, tmp_p)
-        os.replace(tmp_p, target_p)
+        shutil.copymode(real_target, tmp_p)
+        os.replace(tmp_p, real_target)
 
     # Validate MAKO conf.toml via mako-cli validate if present; auto-revert on failure
     mako_validated: bool | None = None

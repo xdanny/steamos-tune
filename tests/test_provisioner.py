@@ -159,6 +159,35 @@ class TestProvisionerSetup(unittest.TestCase):
         self.assertTrue(plan["configure_sysctl"])
         self.assertFalse(plan["enable_lavd"])
 
+    def test_decky_upgrade_on_active_service_sets_restart_decky(self) -> None:
+        older_active_decky = {
+            "system": {"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002", "gpu_pci_device": "0x1435"},
+            "tuning": {},
+            "decky": {
+                "service_active": True,
+                "binary_present": True,
+                "version": "v3.1.0",
+                "plugins": [],
+            },
+            "mako": {"installed": False},
+            "proton": {},
+            "flatpak": {},
+            "games": {},
+        }
+        hw = resolve_hardware_profile(older_active_decky["system"])
+        plan = provisioner.build_setup_plan(
+            older_active_decky, hw, _upstream_fixture(), only="decky"
+        )
+        self.assertEqual(plan["install_decky_version"], "3.2.0")
+        self.assertTrue(plan["restart_decky"])
+        script = provisioner._build_setup_user_script(plan)
+        self.assertIn("sudo systemctl restart plugin_loader.service", script)
+
+        bash_cmd = _find_bash_runner()
+        if bash_cmd:
+            p_chk = subprocess.run([*bash_cmd, "-n"], input=script.encode("utf-8"), capture_output=True)
+            self.assertEqual(p_chk.returncode, 0, p_chk.stderr.decode("utf-8", errors="replace"))
+
     def test_generated_setup_user_and_root_scripts_pass_bash_n(self) -> None:
         bash_cmd = _find_bash_runner()
         if not bash_cmd:

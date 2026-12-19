@@ -262,12 +262,151 @@ def _bash_sync_heroic_proton_block(steam_dir_name: str) -> list[str]:
     ]
 
 
+_VDF_TOK_RE = re.compile(r'//[^\r\n]*|"((?:\\.|[^"\\])*)"|([{}])')
+
+
+def extract_vdf_default_compat_tool(txt: str) -> str | None:
+    """Brace-balanced lookup of `CompatToolMapping -> "0" -> "name"` regardless of entry order."""
+    tokens: list[tuple[str, str, int, int]] = []
+    for m in _VDF_TOK_RE.finditer(txt):
+        if m.group(1) is not None:
+            tokens.append(("STR", m.group(1), m.start(), m.end()))
+        elif m.group(2) is not None:
+            tokens.append((m.group(2), m.group(2), m.start(), m.end()))
+
+    depth = 0
+    i = 0
+    n = len(tokens)
+    while i < n:
+        kind, val, _s, _e = tokens[i]
+        if kind == "{":
+            depth += 1
+        elif kind == "}":
+            depth = max(0, depth - 1)
+        elif kind == "STR" and val == "CompatToolMapping" and i + 1 < n and tokens[i + 1][0] == "{":
+            map_depth = depth + 1
+            j = i + 2
+            cur_d = map_depth
+            while j < n and cur_d >= map_depth:
+                tk, tv, _ts, _te = tokens[j]
+                if tk == "{":
+                    cur_d += 1
+                elif tk == "}":
+                    cur_d -= 1
+                elif cur_d == map_depth and tk == "STR" and j + 1 < n and tokens[j + 1][0] == "{":
+                    if tv == "0":
+                        zero_depth = map_depth + 1
+                        k = j + 2
+                        zd = zero_depth
+                        while k < n and zd >= zero_depth:
+                            zk, zv, _zs, _ze = tokens[k]
+                            if zk == "{":
+                                zd += 1
+                            elif zk == "}":
+                                zd -= 1
+                            elif zd == zero_depth and zk == "STR" and k + 1 < n and tokens[k + 1][0] == "STR":
+                                if zv == "name":
+                                    return tokens[k + 1][1]
+                                k += 1
+                            k += 1
+                        return None
+                j += 1
+        i += 1
+    return None
+
+
+def set_vdf_default_compat_tool(txt: str, tool_name: str) -> str:
+    """
+    Update or insert `CompatToolMapping -> "0" -> "name"` in Steam `config.vdf`
+    using a brace-balanced token scan so app-specific mappings before `"0"` never
+    cause duplicate `"0"` blocks.
+    """
+    eol = "\r\n" if "\r\n" in txt else "\n"
+    esc_tool = tool_name.replace("\\", "\\\\").replace('"', '\\"')
+    tokens: list[tuple[str, str, int, int]] = []
+    for m in _VDF_TOK_RE.finditer(txt):
+        if m.group(1) is not None:
+            tokens.append(("STR", m.group(1), m.start(), m.end()))
+        elif m.group(2) is not None:
+            tokens.append((m.group(2), m.group(2), m.start(), m.end()))
+
+    depth = 0
+    i = 0
+    n = len(tokens)
+    while i < n:
+        kind, val, _s, _e = tokens[i]
+        if kind == "{":
+            depth += 1
+        elif kind == "}":
+            depth = max(0, depth - 1)
+        elif kind == "STR" and val == "CompatToolMapping" and i + 1 < n and tokens[i + 1][0] == "{":
+            map_open_end = tokens[i + 1][3]
+            map_depth = depth + 1
+            j = i + 2
+            cur_d = map_depth
+            while j < n and cur_d >= map_depth:
+                tk, tv, _ts, _te = tokens[j]
+                if tk == "{":
+                    cur_d += 1
+                elif tk == "}":
+                    cur_d -= 1
+                elif cur_d == map_depth and tk == "STR" and j + 1 < n and tokens[j + 1][0] == "{":
+                    if tv == "0":
+                        zero_open_end = tokens[j + 1][3]
+                        zero_depth = map_depth + 1
+                        k = j + 2
+                        zd = zero_depth
+                        while k < n and zd >= zero_depth:
+                            zk, zv, _zs, _ze = tokens[k]
+                            if zk == "{":
+                                zd += 1
+                            elif zk == "}":
+                                zd -= 1
+                            elif zd == zero_depth and zk == "STR" and k + 1 < n and tokens[k + 1][0] == "STR":
+                                if zv == "name":
+                                    vs, ve = tokens[k + 1][2], tokens[k + 1][3]
+                                    return txt[:vs] + f'"{esc_tool}"' + txt[ve:]
+                                k += 1
+                            k += 1
+                        ins = f'{eol}\t\t\t\t\t\t"name"\t\t"{esc_tool}"'
+                        return txt[:zero_open_end] + ins + txt[zero_open_end:]
+                j += 1
+            ins_zero = (
+                f'{eol}\t\t\t\t\t"0"'
+                f"{eol}\t\t\t\t\t{{"
+                f'{eol}\t\t\t\t\t\t"name"\t\t"{esc_tool}"'
+                f'{eol}\t\t\t\t\t\t"config"\t\t""'
+                f'{eol}\t\t\t\t\t\t"priority"\t\t"75"'
+                f"{eol}\t\t\t\t\t}}"
+            )
+            return txt[:map_open_end] + ins_zero + txt[map_open_end:]
+        i += 1
+
+    # No CompatToolMapping block yet: insert inside "Steam" { ... }
+    for idx, (kind, val, _s, _e) in enumerate(tokens):
+        if kind == "STR" and val == "Steam" and idx + 1 < n and tokens[idx + 1][0] == "{":
+            steam_open_end = tokens[idx + 1][3]
+            ins_map = (
+                f'{eol}\t\t\t\t"CompatToolMapping"'
+                f"{eol}\t\t\t\t{{"
+                f'{eol}\t\t\t\t\t"0"'
+                f"{eol}\t\t\t\t\t{{"
+                f'{eol}\t\t\t\t\t\t"name"\t\t"{esc_tool}"'
+                f'{eol}\t\t\t\t\t\t"config"\t\t""'
+                f'{eol}\t\t\t\t\t\t"priority"\t\t"75"'
+                f"{eol}\t\t\t\t\t}}"
+                f"{eol}\t\t\t\t}}"
+            )
+            return txt[:steam_open_end] + ins_map + txt[steam_open_end:]
+    return txt
+
+
 def _bash_set_default_proton_block(target_tool: str, command_name: str = "setup") -> list[str]:
     tool_bash_arg = '"$GE_DIR_NAME"' if target_tool == "__INSTALLED_GE_DIR__" else shlex.quote(target_tool)
     return [
         'echo "--- Configuring Steam default global Proton (config.vdf) ---"',
         'if pgrep -x steam >/dev/null 2>&1; then',
-        '  echo "Error: Steam is running (`pgrep -x steam`). Stop Steam cleanly (`steam -shutdown` in Desktop Mode) before using --set-default-proton." >&2',
+        "  echo 'Error: Steam is running (pgrep -x steam). Stop Steam cleanly (steam -shutdown in Desktop Mode) before using --set-default-proton.' >&2",
         '  exit 1',
         'fi',
         f'python3 - "$BAK" "$STAMP" {shlex.quote(command_name)} {tool_bash_arg} <<\'PY\'',
@@ -278,10 +417,11 @@ def _bash_set_default_proton_block(target_tool: str, command_name: str = "setup"
         '    os.path.join(home, ".local/share/Steam/config/config.vdf"),',
         '    os.path.join(home, ".var/app/com.valvesoftware.Steam/.local/share/Steam/config/config.vdf"),',
         ']',
-        'cfg = next((p for p in candidates if os.path.isfile(p)), None)',
-        'if not cfg:',
+        'cfg_link = next((p for p in candidates if os.path.isfile(p)), None)',
+        'if not cfg_link:',
         '    print("Steam config.vdf not found; skipping default Proton mapping.")',
         '    sys.exit(0)',
+        'cfg = os.path.realpath(cfg_link)',
         'with open(cfg, "rb") as f:',
         '    raw = f.read()',
         'txt = raw.decode("utf-8", errors="surrogateescape")',
@@ -294,23 +434,46 @@ def _bash_set_default_proton_block(target_tool: str, command_name: str = "setup"
         'mf["files"].append({"original_path": cfg, "backup_name": bak_name, "mode": os.stat(cfg).st_mode & 0o777})',
         'with open(mf_path, "w", encoding="utf-8") as f:',
         '    json.dump(mf, f, indent=2)',
-        'pat = re.compile(r\'("CompatToolMapping"\\s*\\{\\s*"0"\\s*\\{[^{}]*?"name"\\s+")([^"]*)(")\', re.S)',
-        'if pat.search(txt):',
-        '    new_txt = pat.sub(lambda m: m.group(1) + tool_name + m.group(3), txt, count=1)',
-        'elif \'"CompatToolMapping"\' in txt:',
-        '    new_txt = re.sub(',
-        '        r\'("CompatToolMapping"\\s*\\{)\',',
-        '        lambda m: m.group(1) + f\'\\n\\t\\t\\t\\t\\t"0"\\n\\t\\t\\t\\t\\t{{\\n\\t\\t\\t\\t\\t\\t"name"\\t\\t"{tool_name}"\\n\\t\\t\\t\\t\\t\\t"config"\\t\\t""\\n\\t\\t\\t\\t\\t\\t"priority"\\t\\t"75"\\n\\t\\t\\t\\t\\t}}\',',
-        '        txt,',
-        '        count=1,',
-        '    )',
-        'else:',
-        '    new_txt = re.sub(',
-        '        r\'("Steam"\\s*\\{)\',',
-        '        lambda m: m.group(1) + f\'\\n\\t\\t\\t\\t"CompatToolMapping"\\n\\t\\t\\t\\t{{\\n\\t\\t\\t\\t\\t"0"\\n\\t\\t\\t\\t\\t{{\\n\\t\\t\\t\\t\\t\\t"name"\\t\\t"{tool_name}"\\n\\t\\t\\t\\t\\t\\t"config"\\t\\t""\\n\\t\\t\\t\\t\\t\\t"priority"\\t\\t"75"\\n\\t\\t\\t\\t\\t}}\\n\\t\\t\\t\\t}}\',',
-        '        txt,',
-        '        count=1,',
-        '    )',
+        'tok_re = re.compile(r\'//[^\\r\\n]*|"((?:\\\\.|[^"\\\\])*)"|([{}])\')',
+        'def update_vdf(t, tool):',
+        '    eol = "\\r\\n" if "\\r\\n" in t else "\\n"',
+        '    esc = tool.replace("\\\\", "\\\\\\\\").replace(\'"\', \'\\\\"\')',
+        '    toks = [("STR", m.group(1), m.start(), m.end()) if m.group(1) is not None else (m.group(2), m.group(2), m.start(), m.end()) for m in tok_re.finditer(t) if m.group(1) is not None or m.group(2) is not None]',
+        '    d = 0; i = 0; n = len(toks)',
+        '    while i < n:',
+        '        k, v, _s, _e = toks[i]',
+        '        if k == "{": d += 1',
+        '        elif k == "}": d = max(0, d - 1)',
+        '        elif k == "STR" and v == "CompatToolMapping" and i + 1 < n and toks[i + 1][0] == "{":',
+        '            mo = toks[i + 1][3]; md = d + 1; j = i + 2; cd = md',
+        '            while j < n and cd >= md:',
+        '                tk, tv, _ts, _te = toks[j]',
+        '                if tk == "{": cd += 1',
+        '                elif tk == "}": cd -= 1',
+        '                elif cd == md and tk == "STR" and j + 1 < n and toks[j + 1][0] == "{" and tv == "0":',
+        '                    zo = toks[j + 1][3]; zd0 = md + 1; kk = j + 2; zd = zd0',
+        '                    while kk < n and zd >= zd0:',
+        '                        zk, zv, _zs, _ze = toks[kk]',
+        '                        if zk == "{": zd += 1',
+        '                        elif zk == "}": zd -= 1',
+        '                        elif zd == zd0 and zk == "STR" and kk + 1 < n and toks[kk + 1][0] == "STR":',
+        '                            if zv == "name":',
+        '                                vs, ve = toks[kk + 1][2], toks[kk + 1][3]',
+        '                                return t[:vs] + f\'"{esc}"\' + t[ve:]',
+        '                            kk += 1',
+        '                        kk += 1',
+        '                    return t[:zo] + f\'{eol}\\t\\t\\t\\t\\t\\t"name"\\t\\t"{esc}"\' + t[zo:]',
+        '                j += 1',
+        '            ins = f\'{eol}\\t\\t\\t\\t\\t"0"{eol}\\t\\t\\t\\t\\t{{{eol}\\t\\t\\t\\t\\t\\t"name"\\t\\t"{esc}"{eol}\\t\\t\\t\\t\\t\\t"config"\\t\\t""{eol}\\t\\t\\t\\t\\t\\t"priority"\\t\\t"75"{eol}\\t\\t\\t\\t\\t}}\'',
+        '            return t[:mo] + ins + t[mo:]',
+        '        i += 1',
+        '    for idx, (k, v, _s, _e) in enumerate(toks):',
+        '        if k == "STR" and v == "Steam" and idx + 1 < n and toks[idx + 1][0] == "{":',
+        '            so = toks[idx + 1][3]',
+        '            ins = f\'{eol}\\t\\t\\t\\t"CompatToolMapping"{eol}\\t\\t\\t\\t{{{eol}\\t\\t\\t\\t\\t"0"{eol}\\t\\t\\t\\t\\t{{{eol}\\t\\t\\t\\t\\t\\t"name"\\t\\t"{esc}"{eol}\\t\\t\\t\\t\\t\\t"config"\\t\\t""{eol}\\t\\t\\t\\t\\t\\t"priority"\\t\\t"75"{eol}\\t\\t\\t\\t\\t}}{eol}\\t\\t\\t\\t}}\'',
+        '            return t[:so] + ins + t[so:]',
+        '    return t',
+        'new_txt = update_vdf(txt, tool_name)',
         'tmp = cfg + ".steamos_tune.tmp"',
         'with open(tmp, "wb") as f:',
         '    f.write(new_txt.encode("utf-8", errors="surrogateescape"))',
@@ -430,7 +593,7 @@ def _bash_optiscaler_repair_block(fix_paths: list[str], command_name: str = "upd
         '  if [ -f "$INI" ]; then',
         f'    python3 - "$INI" "$BAK" "$STAMP" {shlex.quote(command_name)} <<\'PY\'',
         'import datetime, json, os, re, shutil, sys',
-        'ini_path, bak_dir, stamp, cmd_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
+        'ini_path, bak_dir, stamp, cmd_name = os.path.realpath(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]',
         'gdir = os.path.dirname(os.path.abspath(ini_path))',
         'for ac_dir in ("EasyAntiCheat", "BattlEye", "GameGuard"):',
         '    if os.path.isdir(os.path.join(gdir, ac_dir)) or os.path.isdir(os.path.join(os.path.dirname(gdir), ac_dir)):',

@@ -104,6 +104,7 @@ def build_setup_plan(
             plan["root_steps"].append(f"Install Decky Loader ({target_d}) & enable `plugin_loader.service`")
         elif up_decky_ver and cur_decky_ver and _norm_ver(up_decky_ver) > _norm_ver(cur_decky_ver):
             plan["install_decky_version"] = up_decky_ver
+            plan["restart_decky"] = True
             plan["user_steps"].append(f"Download Decky Loader v{up_decky_ver} release binary")
             plan["root_steps"].append(f"Upgrade Decky Loader ({cur_decky_ver} -> {up_decky_ver}) & restart `plugin_loader.service`")
         elif not decky.get("service_active"):

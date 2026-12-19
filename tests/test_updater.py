@@ -253,6 +253,113 @@ class TestOptiScalerRepairAndBashValidation(unittest.TestCase):
         self.assertEqual(p_exec.returncode, 0, p_exec.stderr.decode("utf-8", errors="replace"))
         self.assertIn(b"STEAMOS_TUNE_USER_UPDATES_OK", p_exec.stdout)
 
+    def test_steam_running_guard_never_executes_steam_binary(self) -> None:
+        bash_cmd = _find_bash_runner()
+        if not bash_cmd:
+            self.skipTest("No POSIX bash / WSL bash available on this host")
+
+        guard_block = "\n".join(updater._bash_set_default_proton_block("GE-Proton11-19"))
+        harness = (
+            "set -uo pipefail\n"
+            'TMPD="$(mktemp -d)"\n'
+            'trap \'rm -rf "$TMPD"\' EXIT\n'
+            'mkdir -p "$TMPD/bin" "$TMPD/bak"\n'
+            'cat > "$TMPD/bin/pgrep" <<\'EOF\'\n'
+            "#!/usr/bin/env bash\n"
+            "exit 0\n"
+            "EOF\n"
+            'cat > "$TMPD/bin/steam" <<EOF\n'
+            "#!/usr/bin/env bash\n"
+            'touch "$TMPD/steam_invoked"\n'
+            "exit 0\n"
+            "EOF\n"
+            'chmod +x "$TMPD/bin/pgrep" "$TMPD/bin/steam"\n'
+            'export PATH="$TMPD/bin:$PATH" HOME="$TMPD" BAK="$TMPD/bak" STAMP="20261219_130000"\n'
+            "( set -euo pipefail\n"
+            + guard_block
+            + "\n)\n"
+            'RC=$?\n'
+            'if [ -f "$TMPD/steam_invoked" ]; then echo "STEAM_WAS_INVOKED" >&2; exit 99; fi\n'
+            'if [ "$RC" -ne 1 ]; then echo "UNEXPECTED_RC=$RC" >&2; exit 98; fi\n'
+            'echo "GUARD_SAFE_OK"\n'
+        )
+        proc = subprocess.run([*bash_cmd, "-s"], input=harness.encode("utf-8"), capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+        self.assertIn(b"GUARD_SAFE_OK", proc.stdout)
+        self.assertIn(b"Error: Steam is running", proc.stderr)
+
+    def test_compat_tool_mapping_updates_zero_after_app_entries_without_duplicates(self) -> None:
+        vdf_app_first = (
+            '"InstallConfigStore"\n'
+            "{\n"
+            '\t"Software"\n'
+            "\t{\n"
+            '\t\t"Valve"\n'
+            "\t\t{\n"
+            '\t\t\t"Steam"\n'
+            "\t\t\t{\n"
+            '\t\t\t\t"CompatToolMapping"\n'
+            "\t\t\t\t{\n"
+            '\t\t\t\t\t"1593500"\n'
+            "\t\t\t\t\t{\n"
+            '\t\t\t\t\t\t"name"\t\t"proton_experimental"\n'
+            '\t\t\t\t\t\t"config"\t\t""\n'
+            '\t\t\t\t\t\t"priority"\t\t"250"\n'
+            "\t\t\t\t\t}\n"
+            '\t\t\t\t\t"0"\n'
+            "\t\t\t\t\t{\n"
+            '\t\t\t\t\t\t"name"\t\t"GE-Proton10-26"\n'
+            '\t\t\t\t\t\t"config"\t\t""\n'
+            '\t\t\t\t\t\t"priority"\t\t"75"\n'
+            "\t\t\t\t\t}\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}\n"
+        )
+        self.assertEqual(updater.extract_vdf_default_compat_tool(vdf_app_first), "GE-Proton10-26")
+
+        updated_once = updater.set_vdf_default_compat_tool(vdf_app_first, "GE-Proton11-19-x86_64")
+        self.assertEqual(updater.extract_vdf_default_compat_tool(updated_once), "GE-Proton11-19-x86_64")
+        self.assertEqual(len(re.findall(r'"0"\s*\{', updated_once)), 1)
+        self.assertIn('"1593500"', updated_once)
+        self.assertIn('"proton_experimental"', updated_once)
+
+        # Idempotent on repeated application
+        updated_twice = updater.set_vdf_default_compat_tool(updated_once, "GE-Proton11-19-x86_64")
+        self.assertEqual(updated_twice, updated_once)
+
+        # Also verify live bash block updates `"0"` in place when `"1593500"` comes first
+        bash_cmd = _find_bash_runner()
+        if bash_cmd:
+            block = "\n".join(updater._bash_set_default_proton_block("GE-Proton11-19-x86_64"))
+            harness = (
+                "set -euo pipefail\n"
+                'TMPD="$(mktemp -d)"\n'
+                'trap \'rm -rf "$TMPD"\' EXIT\n'
+                'mkdir -p "$TMPD/bin" "$TMPD/bak" "$TMPD/.local/share/Steam/config"\n'
+                'printf "#!/usr/bin/env bash\\nexit 1\\n" > "$TMPD/bin/pgrep"\n'
+                'chmod +x "$TMPD/bin/pgrep"\n'
+                "cat > \"$TMPD/.local/share/Steam/config/config.vdf\" <<'VDFEOF'\n"
+                + vdf_app_first
+                + "VDFEOF\n"
+                'export PATH="$TMPD/bin:$PATH" HOME="$TMPD" BAK="$TMPD/bak" STAMP="20261219_130500"\n'
+                + block
+                + "\n"
+                'python3 - "$TMPD/.local/share/Steam/config/config.vdf" <<\'PYCHK\'\n'
+                "import re, sys\n"
+                't = open(sys.argv[1], encoding="utf-8").read()\n'
+                'assert len(re.findall(r\'"0"\\s*\\{\', t)) == 1, t\n'
+                'assert "GE-Proton11-19-x86_64" in t and "proton_experimental" in t, t\n'
+                'assert "GE-Proton10-26" not in t, t\n'
+                'print("BASH_VDF_INPLACE_OK")\n'
+                "PYCHK\n"
+            )
+            p_vdf = subprocess.run([*bash_cmd, "-s"], input=harness.encode("utf-8"), capture_output=True, timeout=10)
+            self.assertEqual(p_vdf.returncode, 0, p_vdf.stderr.decode("utf-8", errors="replace"))
+            self.assertIn(b"BASH_VDF_INPLACE_OK", p_vdf.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

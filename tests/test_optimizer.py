@@ -222,6 +222,41 @@ class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
             self.assertEqual(got_reg.read_bytes(), orig_reg)
             self.assertEqual(vdf_p.read_bytes(), orig_vdf)
 
+    def test_symlinked_config_preserved_across_optimize_and_rollback(self) -> None:
+        hw = resolve_hardware_profile({"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002"})
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            dotfile_conf = home / "dotfiles/mako/conf.toml"
+            dotfile_conf.parent.mkdir(parents=True)
+            orig_bytes = b'[[profile]]\nname = "Cyberpunk 2077"\nmako_fg_mode = "quality"\nflow_scale = 1.0\nanti_lag = false\n'
+            dotfile_conf.write_bytes(orig_bytes)
+
+            mako_link = home / ".config/mako-render/conf.toml"
+            mako_link.parent.mkdir(parents=True)
+            try:
+                mako_link.symlink_to(dotfile_conf)
+            except OSError as exc:
+                self.skipTest(f"OS symlink privilege unavailable: {exc}")
+
+            self.assertTrue(mako_link.is_symlink())
+
+            res = optimizer.execute_local_optimize(
+                hw, only="mako-profiles", home_dir=home, dry_run=False, wineserver_running=False, steam_running=False
+            )
+            self.assertIsNotNone(res["backup_id"])
+            # Symlink MUST remain a symlink, and underlying dotfile MUST be updated!
+            self.assertTrue(mako_link.is_symlink())
+            self.assertIn(b'mako_fg_mode = "balanced"', dotfile_conf.read_bytes())
+            self.assertEqual(mako_link.read_bytes(), dotfile_conf.read_bytes())
+
+            rb = optimizer.execute_local_rollback(
+                res["backup_id"], home_dir=home, wineserver_running=False, steam_running=False
+            )
+            self.assertEqual(rb["backup_id"], res["backup_id"])
+            self.assertTrue(mako_link.is_symlink())
+            self.assertEqual(dotfile_conf.read_bytes(), orig_bytes)
+            self.assertEqual(mako_link.read_bytes(), orig_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

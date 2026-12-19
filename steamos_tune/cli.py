@@ -516,9 +516,50 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
 
     steam_global_compat = None
     cfg_vdf = read_text(steam_root / "config/config.vdf", max_bytes=1048576) or ""
-    m_compat = re.search(r'"CompatToolMapping"\s*\{\s*"0"\s*\{\s*"name"\s+"([^"]+)"', cfg_vdf, re.S)
-    if m_compat:
-        steam_global_compat = m_compat.group(1)
+    if cfg_vdf:
+        _toks = [
+            ("STR", _m.group(1)) if _m.group(1) is not None else (_m.group(2), _m.group(2))
+            for _m in re.finditer(r'//[^\r\n]*|"((?:\\.|[^"\\])*)"|([{}])', cfg_vdf)
+            if _m.group(1) is not None or _m.group(2) is not None
+        ]
+        _d = 0
+        _i = 0
+        _n = len(_toks)
+        while _i < _n and steam_global_compat is None:
+            _k, _v = _toks[_i]
+            if _k == "{":
+                _d += 1
+            elif _k == "}":
+                _d = max(0, _d - 1)
+            elif _k == "STR" and _v == "CompatToolMapping" and _i + 1 < _n and _toks[_i + 1][0] == "{":
+                _md = _d + 1
+                _j = _i + 2
+                _cd = _md
+                while _j < _n and _cd >= _md:
+                    _tk, _tv = _toks[_j]
+                    if _tk == "{":
+                        _cd += 1
+                    elif _tk == "}":
+                        _cd -= 1
+                    elif _cd == _md and _tk == "STR" and _j + 1 < _n and _toks[_j + 1][0] == "{" and _tv == "0":
+                        _zd0 = _md + 1
+                        _kk = _j + 2
+                        _zd = _zd0
+                        while _kk < _n and _zd >= _zd0:
+                            _zk, _zv = _toks[_kk]
+                            if _zk == "{":
+                                _zd += 1
+                            elif _zk == "}":
+                                _zd -= 1
+                            elif _zd == _zd0 and _zk == "STR" and _kk + 1 < _n and _toks[_kk + 1][0] == "STR":
+                                if _zv == "name":
+                                    steam_global_compat = _toks[_kk + 1][1]
+                                    break
+                                _kk += 1
+                            _kk += 1
+                        break
+                    _j += 1
+            _i += 1
 
     steam_games = {}
     for lib in steam_libs:
