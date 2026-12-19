@@ -381,5 +381,217 @@ class TestRenderersAndCli(unittest.TestCase):
         self.assertNotIn("**2.8 ms**", md)
 
 
+class TestAuditIntelligencePR3(unittest.TestCase):
+    def setUp(self) -> None:
+        self.deck_data = _healthy_deck_data()
+        self.deck_hw = resolve_hardware_profile(self.deck_data["system"])
+
+    def test_kernel_fault_filter_excludes_cmdline_and_benign_mce_and_flags_faults(self) -> None:
+        benign_dmesg = "\n".join([
+            "Dec 19 10:00:01 steamdeck kernel: Command line: BOOT_IMAGE=/efi/steamos/vmlinuz amdgpu.lockup_timeout=5000,10000,10000,5000 amdgpu.gpu_recovery=1",
+            "Dec 19 10:00:01 steamdeck kernel: Kernel command line: quiet splash amdgpu.hang=0 amdgpu.gpu_reset=1",
+            "Dec 19 10:00:02 steamdeck kernel: MCE: In-kernel MCE decoding enabled.",
+            "Dec 19 10:00:02 steamdeck kernel: mce: CPU0 supports 8 MCE banks",
+        ])
+        self.assertEqual(cli.filter_kernel_fault_lines(benign_dmesg), [])
+
+        fault_dmesg = benign_dmesg + "\n" + "\n".join([
+            "Dec 19 11:12:00 steamdeck kernel: amdgpu 0000:04:00.0: amdgpu: [gfxhub] page fault (src_id:0 ring:24 vmid:3)",
+            "Dec 19 11:12:01 steamdeck kernel: amdgpu 0000:04:00.0: amdgpu: ring gfx_0.0.0 timeout, signaled seq=42, emitted seq=44",
+            "Dec 19 11:12:02 steamdeck kernel: mce: [Hardware Error]: Machine check events logged",
+        ])
+        hits = cli.filter_kernel_fault_lines(fault_dmesg)
+        self.assertEqual(len(hits), 3)
+
+        # Current-boot GPU/MCE fault -> ACTION
+        d_cur = copy.deepcopy(self.deck_data)
+        d_cur["kernel_faults"] = {
+            "current_boot_count": 1,
+            "current_boot_samples": [hits[0]],
+            "previous_boot_count": 0,
+            "previous_boot_samples": [],
+            "devcoredump_present": False,
+        }
+        d_cur["coredumps_7d"] = {"count": 2, "recent_exes": ["Cyberpunk2077.exe", "reaper"]}
+        f_cur = cli.evaluate_findings(d_cur, self.deck_hw)
+        self.assertTrue(any(f["area"] == "GPU/Kernel Stability" and f["severity"] == "ACTION" for f in f_cur))
+
+        # Previous-boot fault -> WARN; user-space coredumps -> INFO
+        d_prev = copy.deepcopy(self.deck_data)
+        d_prev["kernel_faults"] = {
+            "current_boot_count": 0,
+            "current_boot_samples": [],
+            "previous_boot_count": 1,
+            "previous_boot_samples": [hits[1]],
+            "devcoredump_present": False,
+        }
+        d_prev["coredumps_7d"] = cli.parse_coredumpctl_output(
+            '[{"exe":"/usr/bin/reaper"},{"exe":"/home/deck/Games/CP2077/Cyberpunk2077.exe"}]'
+        )
+        self.assertEqual(d_prev["coredumps_7d"], {"count": 2, "recent_exes": ["reaper", "Cyberpunk2077.exe"]})
+        f_prev = cli.evaluate_findings(d_prev, self.deck_hw)
+        self.assertTrue(any(f["area"] == "GPU/Kernel Stability" and f["severity"] == "WARN" for f in f_prev))
+        self.assertTrue(any(f["area"] == "Crash Dumps" and f["severity"] == "INFO" for f in f_prev))
+
+        # Active DRM devcoredump with 0 current-boot journal faults -> clean phrasing (no "0 kernel AMDGPU/MCE fault(s)")
+        d_devcd = copy.deepcopy(self.deck_data)
+        d_devcd["kernel_faults"] = {
+            "current_boot_count": 0,
+            "current_boot_samples": [],
+            "previous_boot_count": 0,
+            "previous_boot_samples": [],
+            "devcoredump_present": True,
+        }
+        f_devcd = cli.evaluate_findings(d_devcd, self.deck_hw)
+        devcd_msgs = [f["message"] for f in f_devcd if f["area"] == "GPU/Kernel Stability" and f["severity"] == "ACTION"]
+        self.assertEqual(len(devcd_msgs), 1)
+        self.assertIn("Active DRM GPU crash dump", devcd_msgs[0])
+        self.assertNotIn("0 kernel AMDGPU/MCE fault", devcd_msgs[0])
+
+        # Clean kernel + 0 coredumps -> OK
+        d_ok = copy.deepcopy(self.deck_data)
+        d_ok["kernel_faults"] = {"current_boot_count": 0, "previous_boot_count": 0, "devcoredump_present": False}
+        d_ok["coredumps_7d"] = {"count": 0, "recent_exes": []}
+        f_ok = cli.evaluate_findings(d_ok, self.deck_hw)
+        self.assertTrue(any(f["area"] == "GPU/Kernel Stability" and f["severity"] == "OK" for f in f_ok))
+
+    def test_battery_health_rendering_desktop_skip_and_degraded_warn(self) -> None:
+        d_bat = copy.deepcopy(self.deck_data)
+        d_bat["battery"] = {
+            "present": True,
+            "name": "BAT1",
+            "status": "Not charging",
+            "capacity_pct": 76,
+            "health_pct": 98.1,
+            "cycle_count": 42,
+        }
+        findings_ok = cli.evaluate_findings(d_bat, self.deck_hw)
+        self.assertFalse(any(f["area"] == "Battery" for f in findings_ok))
+        term = cli.render_terminal("deck@host", d_bat, self.deck_hw, findings_ok, no_color=True)
+        md = cli.render_markdown("deck@host", d_bat, self.deck_hw, findings_ok)
+        self.assertIn("Battery  : 76% (Not charging) | Health: 98.1% | Cycles: 42", term)
+        self.assertIn("- **Battery:** `76% (Not charging)` | **Health:** `98.1%` | **Cycles:** `42`", md)
+        self.assertNotIn("\\|", md)
+
+        # Desktop with no battery omits Battery line completely
+        d_nobat = copy.deepcopy(self.deck_data)
+        d_nobat["battery"] = None
+        term_nb = cli.render_terminal("pc@host", d_nobat, self.deck_hw, findings_ok, no_color=True)
+        self.assertNotIn("Battery  :", term_nb)
+
+        # Degraded battery (<80%) emits WARN
+        d_deg = copy.deepcopy(d_bat)
+        d_deg["battery"]["health_pct"] = 74.2
+        f_deg = cli.evaluate_findings(d_deg, self.deck_hw)
+        self.assertTrue(any(f["area"] == "Battery" and f["severity"] == "WARN" for f in f_deg))
+
+    def test_gamescope_qam_caps_mangohud_fps_limit_and_mangoapp_cpu_traps(self) -> None:
+        vdf_gs = (
+            '"UserLocalConfigStore"\n{\n\t"Gamescope"\n\t{\n'
+            '\t\t"AppTargetFrameRate"\n\t\t{\n\t\t\t"e3b0c44298fc1c14"\t\t"45"\n\t\t\t"disabledhash1234"\t\t"30"\n\t\t}\n'
+            '\t\t"DisableFrameLimit"\n\t\t{\n\t\t\t"e3b0c44298fc1c14"\t\t"0"\n\t\t\t"disabledhash1234"\t\t"1"\n\t\t}\n'
+            '\t\t"RefreshRate"\n\t\t{\n\t\t\t"e3b0c44298fc1c14"\t\t"90"\n\t\t}\n'
+            "\t}\n}\n"
+        )
+        caps = cli.parse_gamescope_vdf_caps(vdf_gs)
+        self.assertEqual(caps, [{"profile_id": "e3b0c44298fc1c14", "target_fps": 45, "refresh_hz": 90}])
+        # MangoHud comma-separated toggle slots: ONLY the first slot of the effective (last) line is active at launch
+        self.assertEqual(cli.parse_mangohud_fps_limits("# fps_limit=30\nfps_limit=45,0\n"), [45])
+        self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=0,60,90\n"), [])
+        self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=45\nfps_limit=0,60,90\n"), [])
+        self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=0\nfps_limit=45,90\n"), [45])
+
+        d_ov = copy.deepcopy(self.deck_data)
+        d_ov["overlays"] = {
+            "gamescope_caps": caps,
+            "mangohud_fps_limits": [{"path": "~/.config/MangoHud/MangoHud.conf", "limits": [45]}],
+            "mangoapp_cpu_pct": 6.8,
+        }
+        f_ov = cli.evaluate_findings(d_ov, self.deck_hw)
+        self.assertTrue(any(f["area"] == "Frame Pacing" and f["severity"] == "WARN" and "45fps" in f["message"] for f in f_ov))
+        self.assertTrue(any(f["area"] == "Overlay" and f["severity"] == "WARN" and "fps_limit=45" in f["message"] for f in f_ov))
+        self.assertTrue(any(f["area"] == "Overlay" and f["severity"] == "WARN" and "mangoapp" in f["message"] for f in f_ov))
+
+    def test_binary_shortcuts_vdf_parser_and_env_after_wrapper_footgun(self) -> None:
+        import struct
+
+        appid = 0x9ABCDEF0
+        expected_rungameid = ((appid & 0xFFFFFFFF) << 32) | 0x02000000
+        payload = (
+            b"\x00shortcuts\x00"
+            b"\x000\x00"
+            b"\x02appid\x00" + struct.pack("<I", appid)
+            + b"\x01AppName\x00Cyberpunk 2077 (Heroic)\x00"
+            + b"\x01Exe\x00\"/usr/bin/flatpak\"\x00"
+            + b"\x01LaunchOptions\x00~/lsfg WINEDLLOVERRIDES=\"dxgi=n,b\" %command% -benchmark\x00"
+            + b"\x00tags\x00\x010\x00favorite\x00\x08"
+            + b"\x08\x08"
+        )
+        shortcuts = cli.parse_binary_shortcuts_vdf(payload)
+        self.assertEqual(len(shortcuts), 1)
+        self.assertEqual(shortcuts[0]["appid"], appid)
+        self.assertEqual(shortcuts[0]["rungameid"], expected_rungameid)
+        self.assertEqual(shortcuts[0]["name"], "Cyberpunk 2077 (Heroic)")
+
+        # Valid env-before-wrapper and explicit `env` after wrapper must NOT false-positive
+        self.assertIsNone(cli.detect_env_after_wrapper('WINEDLLOVERRIDES="dxgi=n,b" ~/.local/bin/mako-run %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('gamescope -W 1280 -H 800 -- env WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertIsNotNone(cli.detect_env_after_wrapper('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+
+        d_sc = copy.deepcopy(self.deck_data)
+        d_sc["games"]["shortcuts"] = shortcuts
+        f_sc = cli.evaluate_findings(d_sc, self.deck_hw)
+        lo_findings = [f for f in f_sc if f["area"] == "Launch Options"]
+        self.assertTrue(any(f["severity"] == "ACTION" and "exit 127" in f["message"] for f in lo_findings))
+        self.assertTrue(any(f["severity"] == "WARN" and "leftover benchmark" in f["message"] for f in lo_findings))
+
+    def test_mako_run_freshness_drift_and_optiscaler_hygiene(self) -> None:
+        d = copy.deepcopy(self.deck_data)
+        d["mako"]["mako_run"] = {
+            "present": True,
+            "older_by_sec": 345600.0,  # 4 days older than configuration.py
+            "wrapper_format": "v1",
+            "expected_wrapper_format": "v2",
+        }
+        d["games"]["optiscaler_orphans"] = ["~/Games/Heroic/OptiScaler.ini", "~/Games/Heroic/dxgi.dll"]
+        d["games"]["optiscaler"] = [
+            # Backup path must be ignored completely (even with drifted dx12="dlss")
+            {"path": "~/Games/CP2077/HelixSR-Scaler-backup/OptiScaler.ini", "dx12": "dlss", "dx11": "auto", "fsr_index": "2"},
+            # Active game with verbose logging + watermark
+            {
+                "path": "~/Games/CP2077/bin/x64/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "true",
+                "log_level": "3",
+                "watermark": "true",
+            },
+        ]
+        findings = cli.evaluate_findings(d, self.deck_hw)
+        # HelixSR must still report OK because the drifted entry was inside HelixSR-Scaler-backup!
+        self.assertTrue(any(f["area"] == "HelixSR" and f["severity"] == "OK" for f in findings))
+        # mako-run drift WARN (older timestamp)
+        self.assertTrue(any(f["area"] == "MAKO" and f["severity"] == "WARN" and "newer by 4.0d" in f["message"] for f in findings))
+        # mako-run format drift when mako-run is NEWER than configuration.py (negative older_by_sec) must NOT emit "-12s"
+        d_newer = copy.deepcopy(self.deck_data)
+        d_newer["mako"]["mako_run"] = {
+            "present": True,
+            "older_by_sec": -12.0,
+            "wrapper_format": "v1",
+            "expected_wrapper_format": "v2",
+        }
+        f_newer = cli.evaluate_findings(d_newer, self.deck_hw)
+        mr_msgs = [f["message"] for f in f_newer if f["area"] == "MAKO" and f["severity"] == "WARN" and "mako-run" in f["message"]]
+        self.assertEqual(len(mr_msgs), 1)
+        self.assertIn("wrapper format drifted (`v1` vs expected `v2`)", mr_msgs[0])
+        self.assertNotIn("-12s", mr_msgs[0])
+        # OptiScaler orphan WARN + single concise verbose/watermark WARN
+        opti_warns = [f["message"] for f in findings if f["area"] == "OptiScaler" and f["severity"] == "WARN"]
+        self.assertEqual(len(opti_warns), 2)
+        self.assertTrue(any("Orphaned OptiScaler" in m for m in opti_warns))
+        self.assertTrue(any("verbose disk logging" in m and "debug watermark" in m for m in opti_warns))
+
+
 if __name__ == "__main__":
     unittest.main()
