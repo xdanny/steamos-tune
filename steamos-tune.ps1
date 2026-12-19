@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-    Windows PowerShell launcher for steamos-doctor (forwards all CLI flags verbatim).
+    Windows PowerShell launcher for steamos-tune (forwards all CLI flags verbatim).
 .EXAMPLE
-    .\steamos-doctor.ps1 deck@steamdeck.local -i C:\path\to\deck_ed25519 --check-updates
+    .\steamos-tune.ps1 deck@steamdeck.local -i C:\path\to\deck_ed25519 --check-updates
+    .\steamos-tune.ps1 setup deck@steamdeck.local -i C:\path\to\deck_ed25519 --dry-run
 #>
 
 # Note: intentionally NO param([Parameter(...)]) block so PowerShell common
@@ -24,10 +25,10 @@ function Test-Python39([string]$exe, [string[]]$prefixArgs) {
 $pyExe = $null
 $pyPrefix = @()
 
-# 1. Explicit override via STEAMOS_DOCTOR_PYTHON
-if ($env:STEAMOS_DOCTOR_PYTHON -and (Test-Path -LiteralPath $env:STEAMOS_DOCTOR_PYTHON)) {
-    if (Test-Python39 $env:STEAMOS_DOCTOR_PYTHON @()) {
-        $pyExe = $env:STEAMOS_DOCTOR_PYTHON
+# 1. Explicit override via STEAMOS_TUNE_PYTHON
+if ($env:STEAMOS_TUNE_PYTHON -and (Test-Path -LiteralPath $env:STEAMOS_TUNE_PYTHON)) {
+    if (Test-Python39 $env:STEAMOS_TUNE_PYTHON @()) {
+        $pyExe = $env:STEAMOS_TUNE_PYTHON
     }
 }
 
@@ -47,7 +48,27 @@ if (-not $pyExe) {
     }
 }
 
-# 3. Standard Windows installs, Windows Registry, and uv/pyenv/scoop managed runtimes (non-recursive)
+# 3. Direct uv-managed Python resolution or `uv run --no-project` fallback
+if (-not $pyExe) {
+    $uvCmd = Get-Command 'uv' -ErrorAction SilentlyContinue
+    if ($uvCmd -and $uvCmd.Source) {
+        try {
+            $uvPy = (& $uvCmd.Source python find '>=3.9' 2>$null | Select-Object -First 1)
+            if ($uvPy -and (Test-Path -LiteralPath $uvPy.Trim()) -and (Test-Python39 $uvPy.Trim() @())) {
+                $pyExe = $uvPy.Trim()
+                $pyPrefix = @()
+            } else {
+                $pyExe = $uvCmd.Source
+                $pyPrefix = @('run', '--no-project', '--python', '>=3.9', 'python')
+            }
+        } catch {
+            $pyExe = $uvCmd.Source
+            $pyPrefix = @('run', '--no-project', '--python', '>=3.9', 'python')
+        }
+    }
+}
+
+# 4. Standard Windows installs, Windows Registry, and local uv/pyenv/scoop runtimes (non-recursive)
 if (-not $pyExe) {
     $candidates = New-Object System.Collections.Generic.List[string]
 
@@ -67,11 +88,11 @@ if (-not $pyExe) {
     }
 
     foreach ($glob in @(
+        "$env:APPDATA\uv\python\cpython-3*\python.exe",
+        "$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe",
         "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe",
         "$env:ProgramFiles\Python3*\python.exe",
         "C:\Python3*\python.exe",
-        "$env:APPDATA\uv\python\cpython-3*\python.exe",
-        "$env:LOCALAPPDATA\uv\python\cpython-3*\python.exe",
         "$env:USERPROFILE\scoop\apps\python\current\python.exe",
         "$env:USERPROFILE\.pyenv\pyenv-win\versions\3*\python.exe"
     )) {
@@ -90,14 +111,14 @@ if (-not $pyExe) {
 }
 
 if (-not $pyExe) {
-    [Console]::Error.WriteLine('Error: Python 3.9+ not found. Install Python from https://python.org, set STEAMOS_DOCTOR_PYTHON, or run with python.exe -m steamos_doctor.')
+    [Console]::Error.WriteLine('Error: Python 3.9+ or uv not found. Install uv (https://docs.astral.sh/uv/), set STEAMOS_TUNE_PYTHON, or run with uv run steamos-tune.')
     exit 2
 }
 
 $oldPyPath = $env:PYTHONPATH
 $env:PYTHONPATH = if ($oldPyPath) { "$scriptDir;$oldPyPath" } else { $scriptDir }
 try {
-    & $pyExe @pyPrefix -m steamos_doctor @args
+    & $pyExe @pyPrefix -m steamos_tune @args
     exit $LASTEXITCODE
 } finally {
     $env:PYTHONPATH = $oldPyPath

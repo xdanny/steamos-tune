@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from steamos_doctor.hardware import (
+from steamos_tune.hardware import (
     detect_drm_hardware,
     parse_edid_refresh,
     parse_edid_refresh_bytes,
@@ -46,14 +46,12 @@ class TestEdidParser(unittest.TestCase):
         self.assertEqual(parse_edid_refresh_bytes(edid_90), 90)
 
     def test_multi_dtd_picks_peak_native_refresh(self) -> None:
-        # DTD #0 advertises safe 60 Hz boot timing; DTD #1 advertises 90 Hz OLED peak timing
         dtd0 = _make_dtd(800, 160, 1280, 40, 60)
         dtd1 = _make_dtd(800, 160, 1280, 40, 90)
         edid = bytes(_make_base_edid(dtd0, dtd1))
         self.assertEqual(parse_edid_refresh_bytes(edid), 90)
 
     def test_multi_dtd_ignores_lower_res_high_refresh(self) -> None:
-        # Native 1920x1080@60 monitor that also supports 640x480@120 legacy mode
         dtd0 = _make_dtd(1920, 280, 1080, 45, 60)
         dtd1 = _make_dtd(640, 160, 480, 45, 120)
         edid = bytes(_make_base_edid(dtd0, dtd1))
@@ -63,32 +61,24 @@ class TestEdidParser(unittest.TestCase):
         base = _make_base_edid(_make_dtd(1920, 280, 1080, 45, 60))
         base[126] = 1
         cea = bytearray(128)
-        cea[0] = 0x02  # CEA-861 tag
+        cea[0] = 0x02
         cea[1] = 0x03
-        # Video Data Block (tag=2, len=2) with VIC 16 (1080p60) and VIC 63 (1080p120)
         cea[4] = (2 << 5) | 2
         cea[5] = 16
         cea[6] = 63
-        cea[2] = 7  # DTD start offset
+        cea[2] = 7
         cea[7 : 7 + 18] = _make_dtd(1920, 280, 1080, 45, 120)
         self.assertEqual(parse_edid_refresh_bytes(bytes(base + cea)), 120)
 
     def test_displayid_extension_144hz_panel(self) -> None:
-        # Legion Go 1600x2560 portrait panel with 60 Hz base DTD and 144 Hz DisplayID Type I timing
         base = _make_base_edid(_make_dtd(1600, 160, 2560, 60, 60))
         base[126] = 1
         did = bytearray(128)
-        did[0] = 0x70  # DisplayID extension tag
-        did[1] = 0x13  # DisplayID v1.3
-        did[2] = 23    # Payload bytes (3-byte block header + 20-byte timing)
-        did[5] = 0x03  # Type I Detailed Timing block
-        did[6] = 0x00
-        did[7] = 20
+        did[0], did[1], did[2] = 0x70, 0x13, 23
+        did[5], did[6], did[7] = 0x03, 0x00, 20
         ha, hb, va, vb, hz = 1600, 160, 2560, 60, 144
         pclk_raw = round(((ha + hb) * (va + vb) * hz) / 10000.0) - 1
-        did[8] = pclk_raw & 0xFF
-        did[9] = (pclk_raw >> 8) & 0xFF
-        did[10] = (pclk_raw >> 16) & 0xFF
+        did[8], did[9], did[10] = pclk_raw & 0xFF, (pclk_raw >> 8) & 0xFF, (pclk_raw >> 16) & 0xFF
         struct.pack_into("<H", did, 12, ha - 1)
         struct.pack_into("<H", did, 14, hb - 1)
         struct.pack_into("<H", did, 20, va - 1)
@@ -329,7 +319,6 @@ class TestDrmDetection(unittest.TestCase):
     def test_optimus_hybrid_laptop_picks_rtx_dgpu_and_inherits_igpu_edp_panel(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 2560x1600@165Hz exceeds EDID 1.4's 655.35 MHz 16-bit DTD cap, so real panels store 60Hz in DTD0 + 165Hz in 24-bit DisplayID!
             base = _make_base_edid(_make_dtd(2560, 160, 1600, 60, 60))
             base[126] = 1
             did = bytearray(128)
@@ -343,7 +332,6 @@ class TestDrmDetection(unittest.TestCase):
             struct.pack_into("<H", did, 20, va - 1)
             struct.pack_into("<H", did, 22, vb - 1)
             edid_165 = bytes(base + did)
-            # card0 = AMD iGPU driving internal eDP-1; card1 = muxless NVIDIA RTX 4070 dGPU
             self._write_card(
                 root,
                 "card0",

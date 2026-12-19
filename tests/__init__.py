@@ -1,1 +1,1 @@
-"""Unit test suite for steamos-doctor."""
+"""Unit test suite for steamos-tune."""

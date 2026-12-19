@@ -1,6 +1,6 @@
 # SteamOS & Handheld Performance Stack Guide
 
-A concise technical reference covering the core tools audited by **`steamos-doctor`**: **MAKO**, **HelixSR / HLX FSR 4 Lite**, **OptiScaler**, **Kernel NTSYNC + GE-Proton**, **`scx_lavd`**, and **VM sysctl tuning**.
+A concise technical reference covering the core tools bootstrapped, tuned, and audited by **`steamos-tune`**: **MAKO**, **HelixSR / HLX FSR 4 Lite**, **OptiScaler**, **Kernel NTSYNC + GE-Proton**, **`scx_lavd`**, and **VM sysctl tuning**.
 
 ---
 
@@ -70,7 +70,7 @@ FfxDx12SRPath=auto
 UpscalerIndex=0
 ```
 
-> **Important Gotcha:** Updating HelixSR Scaler resets `Dx12Upscaler=ffx` back to `dlss`. Always re-apply `Dx12Upscaler=ffx` + `[FSR] UpscalerIndex=0` after updates, or run `steamos-doctor` to catch any drift automatically.
+> **Important Gotcha:** Updating HelixSR Scaler resets `Dx12Upscaler=ffx` back to `dlss`. Always re-apply `Dx12Upscaler=ffx` + `[FSR] UpscalerIndex=0` after updates, or run `steamos-tune audit` / `steamos-tune update` to catch and repair any drift automatically.
 
 ### Verification & Safety
 - **Verify active upscaler:** Check `<game_dir>/OptiScaler.log` after launching for:
@@ -105,7 +105,7 @@ On a **15 W shared-TDP Steam Deck APU**, lower CPU synchronization overhead dire
   vm.page_lock_unfairness=1
   ```
   Apply live: `sudo sysctl --system`.  
-  *(Note: SteamOS A/B OS updates wipe `/etc/sysctl.d/` — `steamos-doctor` automatically flags when these revert to defaults.)*
+  *(Note: SteamOS A/B OS updates wipe `/etc/sysctl.d/` — `steamos-tune audit` automatically flags when these revert to defaults, and `steamos-tune setup` / `update` restores them cleanly.)*
 
 ---
 
@@ -119,4 +119,4 @@ Game Engine (V-Sync OFF, Motion Blur OFF, Film Grain OFF, In-Game FG OFF)
                     └──► Gamescope (90 Hz OLED / 60 Hz LCD) + scx_lavd + VM sysctl
 ```
 
-Run `./steamos-doctor <user@host> --check-updates --bench-mako` anytime after an OS, Decky, MAKO, or game update to verify every layer of this stack in under 3 seconds.
+Run `uv run steamos-tune setup <user@host>` (or `./steamos-tune setup <user@host>`) on a fresh handheld to bootstrap this stack, `uv run steamos-tune optimize <user@host>` to apply hardware-aware MAKO & per-game tuning, and `uv run steamos-tune audit <user@host> --check-updates --bench-mako` (or `uvx --from git+https://github.com/xdanny/steamos-tune steamos-tune audit <user@host>`) anytime after an OS, Decky, MAKO, or game update to verify every layer in under a second.

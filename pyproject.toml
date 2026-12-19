@@ -3,16 +3,16 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "steamos-doctor"
+name = "steamos-tune"
 version = "1.0.0"
-description = "Portable, zero-dependency SSH diagnostic and optimization auditor for Steam Deck, SteamOS/Bazzite handhelds, and Linux gaming rigs"
+description = "Turnkey, zero-dependency SSH bootstrapper, optimizer, updater, and auditor for Steam Deck, SteamOS/Bazzite handhelds, and Linux gaming rigs"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
-steamos-doctor = "steamos_doctor.cli:main"
+steamos-tune = "steamos_tune.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["steamos_doctor*"]
+include = ["steamos_tune*"]

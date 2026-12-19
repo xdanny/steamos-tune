@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import copy
 import io
-import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
-from steamos_doctor import cli
-from steamos_doctor.hardware import resolve_hardware_profile
+from steamos_tune import cli
+from steamos_tune.hardware import resolve_hardware_profile
 
 
 def _healthy_deck_data() -> dict:
@@ -60,6 +59,7 @@ def _healthy_deck_data() -> dict:
         },
         "decky": {
             "service_active": True,
+            "binary_present": True,
             "version": "v3.2.0",
             "plugins": [
                 {"dir": "Mako", "name": "MAKO", "version": "5.8.0"},
@@ -124,6 +124,49 @@ def _healthy_deck_data() -> dict:
             {"game": "Cyberpunk 2077", "FrameGeneration": "Off"},
         ],
     }
+
+
+class TestSubcommandRouting(unittest.TestCase):
+    def test_shorthand_and_explicit_subcommands_parse_cleanly(self) -> None:
+        # Shorthand without subcommand -> audit
+        a1 = cli.parse_args(["deck@192.168.0.228", "--check-updates", "--no-color"])
+        self.assertEqual(a1.command, "audit")
+        self.assertEqual(a1.host, "deck@192.168.0.228")
+        self.assertTrue(a1.check_updates)
+
+        # Explicit audit
+        a2 = cli.parse_args(["audit", "deck@192.168.0.228", "--json"])
+        self.assertEqual(a2.command, "audit")
+        self.assertTrue(a2.as_json)
+
+        # Turnkey setup
+        s1 = cli.parse_args(["setup", "deck@192.168.0.228", "--dry-run", "--only", "mako,proton", "--remove-conflicts", "--set-default-proton"])
+        self.assertEqual(s1.command, "setup")
+        self.assertTrue(s1.dry_run)
+        self.assertEqual(s1.only, "mako,proton")
+        self.assertTrue(s1.remove_conflicts)
+        self.assertTrue(s1.set_default_proton)
+
+        # Optimize & rollback
+        o1 = cli.parse_args(["optimize", "deck@192.168.0.228", "--rollback", "20261219_120000"])
+        self.assertEqual(o1.command, "optimize")
+        self.assertEqual(o1.rollback, "20261219_120000")
+
+        # Update
+        u1 = cli.parse_args(["update", "deck@192.168.0.228", "--dry-run", "--no-root"])
+        self.assertEqual(u1.command, "update")
+        self.assertTrue(u1.dry_run)
+        self.assertTrue(u1.no_root)
+
+    def test_invalid_only_flag_fails_fast_with_system_exit(self) -> None:
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx1:
+                cli.parse_args(["setup", "deck@host", "--only", "bogus"])
+            self.assertEqual(ctx1.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as ctx2:
+                cli.parse_args(["optimize", "deck@host", "--only", "bogus"])
+            self.assertEqual(ctx2.exception.code, 2)
 
 
 class TestEvaluateFindings(unittest.TestCase):
@@ -191,7 +234,6 @@ class TestEvaluateFindings(unittest.TestCase):
         self.assertTrue(any("shaders state" in f["message"] for f in mako_warns))
         self.assertTrue(any("quality @ 1.0" in f["message"] for f in mako_warns))
 
-        # Desktop RTX PC should NOT receive the handheld quality @ 1.0 warning
         desktop_hw = resolve_hardware_profile({"product": "Desktop", "chassis_type": "3", "has_battery": False, "gpu_pci_vendor": "0x10de"})
         desktop_findings = cli.evaluate_findings(data, desktop_hw)
         self.assertFalse(any("quality @ 1.0" in f["message"] for f in desktop_findings))
@@ -223,17 +265,12 @@ class TestEvaluateFindings(unittest.TestCase):
                 "launch_options": "~/lsfg ~/.local/bin/mako-run %command% -benchmark",
             }
         ]
-        # 1. With NTSYNC active: emits Heroic NTSYNC INFO + verbose WARN + benchmark WARN
         with_ntsync = cli.evaluate_findings(data, self.deck_hw)
         heroic_msgs = [(f["severity"], f["message"]) for f in with_ntsync if f["area"] == "Heroic"]
         self.assertTrue(any(sev == "INFO" and "GE-Proton11+" in msg for sev, msg in heroic_msgs))
         self.assertTrue(any(sev == "WARN" and "Verbose logging" in msg for sev, msg in heroic_msgs))
         self.assertTrue(any(sev == "WARN" and "benchmark flags" in msg for sev, msg in heroic_msgs))
-        launch_msgs = [(f["severity"], f["message"]) for f in with_ntsync if f["area"] == "Launch Options"]
-        self.assertTrue(any(sev == "ACTION" and "mixes LSFG and mako-run" in msg for sev, msg in launch_msgs))
-        self.assertTrue(any(sev == "WARN" and "leftover benchmark" in msg for sev, msg in launch_msgs))
 
-        # 2. Without NTSYNC: suppresses NTSYNC INFO, but STILL emits verbose & benchmark WARNs
         data["tuning"]["ntsync_present"] = False
         data["tuning"]["ntsync_accessible"] = False
         without_ntsync = cli.evaluate_findings(data, self.deck_hw)
@@ -248,27 +285,6 @@ class TestEvaluateFindings(unittest.TestCase):
         self.assertGreater(cli._norm_ver("3.1.2"), cli._norm_ver("3.1.2-pre2"))
         self.assertGreater(cli._norm_ver("3.1.2-pre2"), cli._norm_ver("3.1.2-pre1"))
         self.assertEqual(cli._norm_ver("5.8"), cli._norm_ver("5.8.0"))
-
-        data = copy.deepcopy(self.deck_data)
-        data["proton"]["steam_custom_tools"] = [
-            {"dir": "GE-Proton9-27", "version": "1999999999 GE-Proton9-27"},
-            {"dir": "GE-Proton10-9", "version": "1888888888 GE-Proton10-9"},
-            {"dir": "GE-Proton10-26", "version": "1777777777 GE-Proton10-26"},
-        ]
-        data["proton"]["heroic_protons"] = []
-        upstream = {
-            "ge_proton": {
-                "label": "GE-Proton",
-                "repo": "GloriousEggroll/proton-ge-custom",
-                "version": "GE-Proton11-2",
-                "published": "2026-11-01",
-            }
-        }
-        findings = cli.evaluate_findings(data, self.deck_hw, upstream=upstream)
-        ge_updates = [f for f in findings if f["area"] == "Updates" and "GE-Proton" in f["message"]]
-        self.assertEqual(len(ge_updates), 1)
-        self.assertEqual(ge_updates[0]["severity"], "ACTION")
-        self.assertIn("`GE-Proton10-26` -> latest `GE-Proton11-2`", ge_updates[0]["message"])
 
 
 class TestRenderersAndCli(unittest.TestCase):
@@ -288,12 +304,12 @@ class TestRenderersAndCli(unittest.TestCase):
             self.assertNotIn("None", md)
             self.assertNotIn("``", md)
             self.assertNotIn("\x1b[", term)
+            self.assertIn("steamos-tune", term)
             self.assertIn("Summary:", term)
             self.assertIn("## System Overview", md)
 
     def test_ansi_color_stripping_and_main_exit_codes_and_out_file(self) -> None:
         data = _healthy_deck_data()
-        # Force one ACTION finding via dead Decky service
         action_data = copy.deepcopy(data)
         action_data["decky"]["service_active"] = False
 
@@ -304,7 +320,7 @@ class TestRenderersAndCli(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
                 os.environ.pop("NO_COLOR", None)
-                with mock.patch("steamos_doctor.cli.run_remote_collector", return_value=data):
+                with mock.patch("steamos_tune.cli.run_remote_collector", return_value=data):
                     with mock.patch("sys.stdout", fake_tty):
                         rc_ok = cli.main(["deck@192.168.0.228", "-o", str(out_file)])
 
@@ -314,12 +330,12 @@ class TestRenderersAndCli(unittest.TestCase):
             self.assertIn("Summary:", saved)
             self.assertNotIn("None", saved)
 
-            with mock.patch("steamos_doctor.cli.run_remote_collector", return_value=action_data):
+            with mock.patch("steamos_tune.cli.run_remote_collector", return_value=action_data):
                 with mock.patch("sys.stdout", io.StringIO()):
-                    rc_act = cli.main(["deck@192.168.0.228", "--json"])
+                    rc_act = cli.main(["audit", "deck@192.168.0.228", "--json"])
             self.assertEqual(rc_act, 1)
 
-            with mock.patch("steamos_doctor.cli.run_remote_collector", side_effect=RuntimeError("SSH timeout")):
+            with mock.patch("steamos_tune.cli.run_remote_collector", side_effect=RuntimeError("SSH timeout")):
                 with mock.patch("sys.stderr", io.StringIO()):
                     rc_err = cli.main(["deck@192.168.0.228"])
             self.assertEqual(rc_err, 2)

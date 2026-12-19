@@ -1,12 +1,13 @@
 ---
-name: steamos-doctor
+name: steamos-tune
 description: >-
-  End-to-end runbook for auditing, updating, optimizing, and benchmarking a Steam Deck
-  (LCD or OLED) or SteamOS/Bazzite handheld over SSH. Use whenever the user asks to
-  optimize Steam Deck or SteamOS handheld performance, run steamos-doctor diagnostics,
-  update or troubleshoot Decky Loader plugins (especially MAKO and HelixSR Manager),
-  configure HLX FSR 4 Lite / OptiScaler, tune SteamOS kernel/sysctl/Proton/NTSYNC,
-  optimize installed Steam or Heroic games, or run repeatable A/B game benchmarks.
+  End-to-end runbook for bootstrapping, auditing, updating, optimizing, and benchmarking
+  a Steam Deck (LCD or OLED) or SteamOS/Bazzite handheld over SSH. Use whenever the user
+  asks to set up or optimize a Steam Deck or SteamOS handheld, run steamos-tune
+  setup/optimize/update/audit workflows, install or troubleshoot Decky Loader plugins
+  (MAKO and HelixSR Manager), configure HLX FSR 4 Lite / OptiScaler, tune SteamOS
+  kernel/sysctl/Proton/NTSYNC, optimize installed Steam or Heroic games, or run
+  repeatable A/B game benchmarks.
 ---
 
 # Steam Deck & SteamOS Remote Optimization Runbook
@@ -20,32 +21,36 @@ Follow this measurement-driven workflow whenever working on a Steam Deck (LCD or
 - **Steam VDF & Wine registry safety:**
   - Before editing `localconfig.vdf` or `config.vdf`, stop Steam cleanly (`steam -shutdown`) and confirm `pgrep -x steam` stays empty (in Game Mode, `gamescope-session` may respawn Steam automatically -- switch to Desktop Mode if Steam restarts immediately).
   - Before editing any game's `pfx/user.reg`, ensure the game and `wineserver` are stopped (otherwise Wine overwrites registry edits on exit) and preserve `dword:00000000` 8-digit hex formatting.
-- **Back up before every edit:** Save backups under `~/.local/share/steamos-doctor/backups/<YYYYMMDD>/` before modifying `conf.toml`, `OptiScaler.ini`, `localconfig.vdf`, `config.vdf`, or game settings.
-- **Sudo tasks (never ask for passwords in chat):** Stage an auditable root script on the device (e.g. `~/.local/share/steamos-doctor/update_root.sh`) and give the user a local interactive `ssh -t` command/script so they type their `sudo` password directly in their own terminal.
+- **Back up before every edit:** Save backups under `~/.local/share/steamos-tune/backups/<backup-id>/` before modifying `conf.toml`, `OptiScaler.ini`, `localconfig.vdf`, `config.vdf`, or game settings.
+- **Sudo tasks (never ask for passwords in chat):** Stage an auditable root script on the device (e.g. `~/.local/share/steamos-tune/setup_root.sh` or `update_root.sh`) and run it via interactive `ssh -t` only when root-owned work is actually needed so the user types their `sudo` password directly in their own terminal.
 
-## 2. Instant Baseline Audit
+## 2. Turnkey CLI Workflows (`steamos-tune`)
 
-Start every session by running the zero-dependency read-only diagnostic CLI from the repo root ([`./steamos-doctor`](../../../steamos-doctor), package [`steamos_doctor/`](../../../steamos_doctor/cli.py)):
+Run the zero-dependency CLI from the repo root ([`./steamos-tune`](../../../steamos-tune), package [`steamos_tune/`](../../../steamos_tune/cli.py)):
 
 ```bash
-# Linux / macOS / WSL (from the repository root)
-./steamos-doctor <deck@host> -i <key> --check-updates
-# Or directly via Python 3.9+
-python3 -m steamos_doctor <deck@host> -i <key> --check-updates
+# Instant run via uv (no clone needed) or from repository root
+uvx --from git+https://github.com/xdanny/steamos-tune steamos-tune audit <deck@host> -i <key> --check-updates
+uv run steamos-tune audit <deck@host> -i <key> --check-updates  # or: ./steamos-tune <deck@host>
+uv run steamos-tune setup <deck@host> -i <key> --dry-run       # preview fresh-device bootstrap
+uv run steamos-tune setup <deck@host> -i <key>                 # install Decky + MAKO 3-layer + HelixSR + GE-Proton + sysctl
+uv run steamos-tune optimize <deck@host> -i <key> --dry-run    # preview hardware-aware MAKO & per-game tuning
+uv run steamos-tune optimize <deck@host> -i <key>              # apply tuning (supports --list-backups / --rollback <id>)
+uv run steamos-tune update <deck@host> -i <key> --dry-run      # preview incremental updates
 
-# Preview or apply needed updates safely (backup-first, interactive sudo only when needed)
-./steamos-doctor <deck@host> -i <key> --apply-updates --dry-run
-./steamos-doctor <deck@host> -i <key> --apply-updates
+# Install globally on PATH with uv, or run the POSIX launcher directly
+uv tool install .
+./steamos-tune audit <deck@host> -i <key> --check-updates
 ```
 
 ```powershell
 # Windows (PowerShell)
-.\steamos-doctor.ps1 <deck@host> -i <key> --check-updates
-# Or via Python 3.9+
-python -m steamos_doctor <deck@host> -i <key> --check-updates
+uv run steamos-tune audit <deck@host> -i <key> --check-updates
+.\steamos-tune.ps1 setup <deck@host> -i <key> --dry-run
+.\steamos-tune.ps1 optimize <deck@host> -i <key> --dry-run
 ```
 
-- Useful flags: `--bench-mako` (profiles MAKO FG GPU ms/frame at native resolution), `--markdown -o report.md`, `--json`, `--known-hosts`, `--no-root`, or env vars `DECK_HOST` / `DECK_KEY` / `DECK_KNOWN_HOSTS`.
+- Useful flags: `--bench-mako` (profiles MAKO FG GPU ms/frame at native resolution), `--markdown -o report.md`, `--json`, `--known-hosts`, `--no-root`, `--only <components>`, `--remove-conflicts`, `--set-default-proton`, `--rollback <backup-id>`, or env vars `DECK_HOST` / `DECK_KEY` / `DECK_KNOWN_HOSTS`.
 - **Exit codes:** `0` = healthy (`OK`/`INFO`/`WARN` only), `1` = at least one `ACTION` item found (not a crash!), `2` = SSH or collector error.
 - Review `ACTION` and `WARN` findings first: wiped `/etc/sysctl.d/` after SteamOS A/B updates, MAKO 3-layer version drift, HelixSR `OptiScaler.ini` resets (`Dx12Upscaler=dlss`), dead `plugin_loader.service`, or leftover `-benchmark` flags.
 
@@ -93,4 +98,4 @@ See [references/game-and-mako-tuning.md](./references/game-and-mako-tuning.md) f
    - Built-in benchmark avg/min/max FPS + frame-time CSV (`p50`, `p95`, `p99` / 1% lows), or MangoHud CSV logging for games without a built-in benchmark.
    - Discover sensors dynamically (never hardcode `card0`/`hwmon7`): find `amdgpu` hwmon via `grep -l '^amdgpu$' /sys/class/hwmon/hwmon*/name` and log GPU clock, wattage, temp, `gpu_busy_percent`, and CPU clock every 2-4 s.
    - Verify runtime state: MAKO `~/.config/mako-render/runtime-state/*.json` (`frame_generation_active`, `effective_flow_scale`, `error`), `OptiScaler.log` (`HLX-FSR-4 loaded`, `Render Resolution`), and `journalctl -k --since "<start>"` for `amdgpu` faults.
-5. **Clean up & re-verify:** Remove temporary `-benchmark` / `--launcher-skip` flags and re-run `./steamos-doctor <deck@host> --check-updates` to confirm **`0 ACTION`**.
+5. **Clean up & re-verify:** Remove temporary `-benchmark` / `--launcher-skip` flags and re-run `./steamos-tune audit <deck@host> --check-updates` to confirm **`0 ACTION`**.

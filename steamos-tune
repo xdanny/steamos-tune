@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-platform POSIX launcher for steamos-doctor (Linux, macOS, WSL).
+# Cross-platform POSIX launcher for steamos-tune (Linux, macOS, WSL).
 set -eu
 
 # Resolve symlinks portably so linking into ~/.local/bin works cleanly
@@ -23,9 +23,13 @@ for cand in python3 python; do
     fi
 done
 
-if [ -z "$PY" ]; then
-    printf 'Error: Python 3.9+ is required to run steamos-doctor.\n' >&2
-    exit 2
+if [ -n "$PY" ]; then
+    PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m steamos_tune "$@"
 fi
 
-PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m steamos_doctor "$@"
+if command -v uv >/dev/null 2>&1; then
+    PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}" exec uv run --no-project --python '>=3.9' python -m steamos_tune "$@"
+fi
+
+printf 'Error: Python 3.9+ (or uv) is required to run steamos-tune.\n' >&2
+exit 2

@@ -3,7 +3,7 @@
 *.md text eol=lf
 *.sh text eol=lf
 .gitignore text eol=lf
-steamos-doctor text eol=lf
+steamos-tune text eol=lf
 *.ps1 text eol=crlf
 *.webp binary
 *.gif binary

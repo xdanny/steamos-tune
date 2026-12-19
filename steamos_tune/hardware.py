@@ -1,9 +1,9 @@
 """
-Hardware abstraction layer for steamos-doctor.
+Hardware abstraction layer for steamos-tune.
 
 Maps raw remote hardware telemetry (DMI product/family/version/chassis, GPU PCI
 vendor/device, DRM panel modes & EDID refresh rate) into a typed HardwareProfile
-so audit thresholds, MAKO guidance, and micro-benchmark dimensions adapt cleanly:
+so audit thresholds, MAKO guidance, and per-game tuning policies adapt cleanly:
   - Steam Deck OLED (Galileo, 1280x800 @ 90 Hz, 15 W Van Gogh RDNA2)
   - Steam Deck LCD  (Jupiter, 1280x800 @ 60 Hz, 15 W Aerith RDNA2)
   - Third-party PC handhelds (ROG Ally, Legion Go / Go S, Ayaneo, GPD, Claw, etc.)
@@ -375,7 +375,6 @@ def detect_drm_hardware(drm_root: str | os.PathLike[str] = "/sys/class/drm") -> 
 
 
 def _detect_gpu_vendor(hw: dict[str, Any]) -> str:
-    # Prioritize authoritative PCI vendor ID of the selected render GPU first
     pci_vendor = (hw.get("gpu_pci_vendor") or "").lower()
     if pci_vendor == "0x10de":
         return "nvidia"
@@ -384,7 +383,6 @@ def _detect_gpu_vendor(hw: dict[str, Any]) -> str:
     if pci_vendor == "0x8086":
         return "intel"
 
-    # Fallback to non-software vulkaninfo device lines
     vulkan_lines = [
         line.lower()
         for line in (hw.get("vulkan_summary") or [])

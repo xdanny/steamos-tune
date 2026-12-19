@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-steamos-doctor: Portable SSH diagnostic & optimization auditor for Steam Deck,
-SteamOS / Bazzite handhelds, and Linux gaming rigs.
+steamos-tune: Turnkey SSH bootstrapper, optimizer, updater, and diagnostic auditor
+for Steam Deck, SteamOS / Bazzite handhelds, and Linux gaming rigs.
 
 Zero external dependencies (Python 3.9+ stdlib + OpenSSH `ssh` client).
-Strictly read-only against the target device unless `--apply-updates` is passed.
+Subcommands:
+  - `steamos-tune audit [host]` (or shorthand `steamos-tune [host]`): 100% read-only audit
+  - `steamos-tune setup [host]`: turnkey idempotent stack bootstrapper
+  - `steamos-tune optimize [host]`: backup-first MAKO profile & per-game config optimizer
+  - `steamos-tune update [host]`: incremental stack updater
 """
 
 from __future__ import annotations
@@ -25,7 +29,11 @@ from typing import Any
 
 from . import __version__
 from .hardware import HardwareProfile, resolve_hardware_profile
+from .optimizer import parse_optimize_only, run_optimize
+from .provisioner import parse_setup_only, run_setup
 from .updater import _extract_ge_token, _norm_ver, apply_updates
+
+SUBCOMMANDS = ("audit", "setup", "optimize", "update")
 
 UPSTREAM_REPOS: dict[str, tuple[str, str]] = {
     "mako": ("eugeniosegala/MAKO", "MAKO"),
@@ -372,7 +380,6 @@ def parse_mako_conf(conf_path):
         })
     return profiles
 
-# Pre-discover fast sysfs/filesystem state before launching parallel subprocess probes
 os_rel = {}
 for line in (read_text("/etc/os-release") or "").splitlines():
     if "=" in line:
@@ -406,8 +413,8 @@ for root in [lib / "steamapps/common" for lib in steam_libs] + [HOME / "Games/He
         valid_scan_roots.append(s)
 
 mako_cli = HOME / ".local/share/mako-render/bin/mako-cli"
+decky_bin = HOME / "homebrew/services/PluginLoader"
 
-# Launch all external CLI probes concurrently; skip slow vulkaninfo when sysfs already resolved PCI GPU
 probes = {}
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     probes["ps"] = pool.submit(run, ["ps", "-eo", "comm,args"], 5)
@@ -436,7 +443,6 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             12,
         )
 
-    # Do pure-Python filesystem reads while subprocesses run concurrently
     disks = []
     for mount in ["/", "/home"] + media_mounts:
         try:
@@ -652,7 +658,6 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             })
             break
 
-# Collect parallel probe results
 def probe_res(name):
     fut = probes.get(name)
     return fut.result() if fut else (-1, "", "")
@@ -742,11 +747,11 @@ if m_ver:
 
 data["decky"] = {
     "service_active": decky_active.strip() == "active",
+    "binary_present": decky_bin.is_file(),
     "version": decky_ver,
     "plugins": plugins,
 }
 
-# Single-pass Flatpak parse (MAKO VulkanLayer + Heroic + Mesa GL)
 mako_fp_branches = []
 mesa_versions = []
 heroic_version = None
@@ -838,7 +843,6 @@ data["games"] = {
 
 data["game_checks"] = game_checks
 
-# Optional MAKO GPU micro-benchmark (uses detected native landscape resolution)
 if "--bench-mako" in sys.argv and mako_cli.is_file():
     bw = drm["panel_width"] or 1280
     bh = drm["panel_height"] or 800
@@ -875,7 +879,7 @@ def _proton_major(name: str) -> int | None:
 
 def _fetch_one_repo(key: str, repo: str, label: str, timeout: float) -> tuple[str, dict[str, str]]:
     url = f"https://api.github.com/repos/{repo}/releases/latest"
-    headers = {"User-Agent": f"steamos-doctor/{__version__}"}
+    headers = {"User-Agent": f"steamos-tune/{__version__}"}
     gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
@@ -935,7 +939,6 @@ def run_remote_collector(
         cmd += ["-p", str(port)]
 
     remote_cmd = "python3 - --bench-mako" if bench_mako else "python3 -"
-    # `--` prevents OpenSSH option injection if host starts with `-`
     cmd += ["--", host, remote_cmd]
 
     outer_timeout = max(timeout + 180, 200) if bench_mako else max(timeout + 45, 60)
@@ -969,7 +972,6 @@ def evaluate_findings(
     def add(severity: str, area: str, message: str, fix: str = "") -> None:
         findings.append({"severity": severity, "area": area, "message": message, "fix": fix})
 
-    # Disk space checks
     for d in data.get("storage_memory", {}).get("disks", []):
         mount = d.get("mount")
         used_pct = d.get("used_pct", 0)
@@ -979,7 +981,6 @@ def evaluate_findings(
         if mount == "/home" and avail_gb < 20:
             add("WARN", "Storage", f"`/home` has only {avail_gb} GB free (risks shader/update slowdowns).")
 
-    # Sysctl & scheduler checks
     tuning = data.get("tuning", {})
     sysctl = tuning.get("sysctl", {})
     wipe_note = " (SteamOS A/B updates wipe /etc/sysctl.d custom tuning)" if hw.is_steamos else ""
@@ -1002,7 +1003,6 @@ def evaluate_findings(
     elif hw.is_steamos:
         add("INFO", "Scheduler", f"sched_ext={tuning.get('sched_ext_state') or 'off'}; consider enabling LAVD via `steamosctl set-cpu-scheduler lavd`.")
 
-    # NTSYNC + Proton checks
     proton = data.get("proton", {})
     ntsync_ready = bool(tuning.get("ntsync_present") and tuning.get("ntsync_accessible"))
     if ntsync_ready:
@@ -1022,7 +1022,6 @@ def evaluate_findings(
                 "Install latest GE-Proton11+ in compatibilitytools.d and set it as default.",
             )
 
-    # Resolve Heroic GE-Proton-latest major version if present
     heroic_latest_major: int | None = None
     for hp in proton.get("heroic_protons", []):
         if (hp.get("dir") or "").lower() == "ge-proton-latest":
@@ -1031,7 +1030,6 @@ def evaluate_findings(
                 heroic_latest_major = _proton_major(tok)
             break
 
-    # Heroic checks (run regardless of NTSYNC availability!)
     for hg in data.get("games", {}).get("heroic", []):
         exe_name = hg.get("exe") or hg.get("id") or "unknown"
         p_name = hg.get("proton") or ""
@@ -1052,7 +1050,6 @@ def evaluate_findings(
         if any(flag in launcher_args for flag in ("-benchmark", "--launcher-skip")):
             add("WARN", "Heroic", f"`{exe_name}` still has leftover benchmark flags in launcherArgs (`{launcher_args}`).")
 
-    # Decky Loader & plugin checks
     decky = data.get("decky", {})
     plugin_list = decky.get("plugins", [])
     if plugin_list and not decky.get("service_active"):
@@ -1063,7 +1060,6 @@ def evaluate_findings(
     if any("helix" in n for n in plugin_names) and any("optiscaler" in n for n in plugin_names):
         add("WARN", "Decky", "Both HelixSR Manager and Decky OptiScaler are installed (redundant).", "Keep HelixSR Manager and remove Decky OptiScaler.")
 
-    # MAKO 3-layer checks (Decky + Native Renderer + Flatpak + Shaders + Profiles)
     mako = data.get("mako", {})
     if mako.get("installed"):
         pv_raw, rv_raw = mako.get("plugin_version"), mako.get("renderer_version")
@@ -1081,7 +1077,6 @@ def evaluate_findings(
         if mako.get("shaders_state") != "ready":
             add("WARN", "MAKO", f"MAKO FG shaders state is `{mako.get('shaders_state') or 'missing'}`.", "Run `~/.local/share/mako-render/bin/mako-cli prepare-mako-fg`.")
 
-        # Check Flatpak extension coverage if Heroic is installed
         heroic_rt = data.get("flatpak", {}).get("heroic_runtime_branch")
         if heroic_rt and heroic_rt not in (mako.get("flatpak_branches") or []):
             add("WARN", "MAKO", f"Heroic runs on Flatpak runtime `{heroic_rt}`, but MAKO Flatpak VulkanLayer `{heroic_rt}` is not installed.", "Open MAKO Decky -> Flatpak Setup -> Install/Update.")
@@ -1109,7 +1104,6 @@ def evaluate_findings(
         if no_antilag:
             add("INFO", "MAKO", f"Anti-Lag is disabled on {len(no_antilag)} MAKO profile(s).", "Enable `anti_lag = true` to cap DXVK/VKD3D frame queue to 1.")
 
-    # OptiScaler / HelixSR check (verifies Dx12Upscaler=ffx, non-drifted Dx11Upscaler, AND [FSR] UpscalerIndex=0)
     optis = data.get("games", {}).get("optiscaler", [])
     has_helixsr = bool(data.get("games", {}).get("helixsr_manager_version"))
     if optis and has_helixsr:
@@ -1131,7 +1125,6 @@ def evaluate_findings(
     elif optis:
         add("INFO", "OptiScaler", f"Detected {len(optis)} OptiScaler.ini config(s) without HelixSR Manager.")
 
-    # Steam launch option hygiene
     for g in data.get("games", {}).get("steam", []):
         g_name = g.get("name") or g.get("appid") or "Unknown Game"
         lo = g.get("launch_options") or ""
@@ -1142,7 +1135,6 @@ def evaluate_findings(
         if any(flag in lo for flag in ("-benchmark", "--launcher-skip")):
             add("WARN", "Launch Options", f"`{g_name}` has leftover benchmark flag(s) in Steam LaunchOptions.")
 
-    # Game graphics config checks (hardware-aware)
     for gc in data.get("game_checks", []):
         gname = gc.get("game")
         if gname == "Red Dead Redemption 2" and hw.gpu_vendor == "amd" and gc.get("async_compute") == "false":
@@ -1156,7 +1148,6 @@ def evaluate_findings(
         if gname == "God of War" and gc.get("latency_stats") == "On" and hw.gpu_vendor == "amd":
             add("INFO", "Game Config", "God of War has NVIDIA `LatencyStats=On` on an AMD GPU.", "Set `LatencyStats=Off` in settings.ini.")
 
-    # Upstream update checks
     if upstream:
         def cmp_up(key: str, installed: str | None) -> None:
             info = upstream.get(key)
@@ -1182,7 +1173,6 @@ def evaluate_findings(
         cmp_up("helixsr_manager", data.get("games", {}).get("helixsr_manager_version"))
         cmp_up("heroic", data.get("flatpak", {}).get("heroic_version"))
 
-        # Extract GE-ProtonX-Y tokens FIRST so timestamps never pollute version comparison
         ge_tokens = []
         for item in proton.get("steam_custom_tools", []) + proton.get("heroic_protons", []):
             tok = _extract_ge_token(item.get("version", "")) or _extract_ge_token(item.get("dir", ""))
@@ -1233,7 +1223,7 @@ def render_markdown(
 
     lines = [
         f"# {title} (`{_md_esc(host)}`)",
-        f"_Generated by `steamos-doctor v{__version__}` on {ts}_",
+        f"_Generated by `steamos-tune v{__version__}` on {ts}_",
         "",
         "## System Overview",
         f"- **Hardware:** `{_md_esc(hw.display_name)}` (`{hw.resolution_str}`, BIOS `{_md_esc(sys_i.get('bios'))}`, DRM `{_md_esc(sys_i.get('drm_card'))}`) | **Session:** `{_md_esc(sys_i.get('session_mode'))}`",
@@ -1333,7 +1323,7 @@ def render_terminal(
     ) or "n/a"
 
     out = [
-        c("1;36", f"=== steamos-doctor v{__version__} :: {_na(host)} ==="),
+        c("1;36", f"=== steamos-tune v{__version__} :: {_na(host)} ==="),
         f"Hardware : {hw.display_name} ({hw.resolution_str}, BIOS {_na(sys_i.get('bios'))}, {_na(sys_i.get('drm_card'))}) | Session: {_na(sys_i.get('session_mode'))}",
         f"{os_label}: {os_val}{os_meta} | Kernel {_na(sys_i.get('kernel'))}",
         f"Memory   : {_na(sm.get('ram_total_gb'))} GB RAM ({_na(sm.get('ram_avail_gb'))} GB avail) | zram {_na(sm.get('zram_gb'))} GB",
@@ -1369,11 +1359,7 @@ def render_terminal(
     return "\n".join(out)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        prog="steamos-doctor",
-        description="Remote SSH diagnostic & optimization auditor for Steam Deck, SteamOS/Bazzite handhelds, and Linux gaming rigs.",
-    )
+def _add_ssh_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "host",
         nargs="?",
@@ -1385,18 +1371,106 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("-p", "--port", type=int, default=None, help="SSH port (default: 22)")
     p.add_argument("--timeout", type=int, default=10, help="SSH connect timeout in seconds (default: 10)")
     p.add_argument("--batch", action="store_true", help="Force SSH BatchMode=yes (fail instead of prompting for passwords)")
-    p.add_argument("--check-updates", action="store_true", help="Compare installed MAKO/Decky/GE-Proton/HelixSR Manager/Heroic against latest GitHub releases")
-    p.add_argument("--apply-updates", action="store_true", help="Apply needed updates (GE-Proton, MAKO 3-layer + shaders, HelixSR Manager, HLX FSR 4 Lite repair, sysctl, Flatpaks)")
-    p.add_argument("--dry-run", action="store_true", help="With --apply-updates, print the update plan without making any changes")
-    p.add_argument("--no-root", action="store_true", help="With --apply-updates, run user-space updates and stage ~/.local/share/steamos-doctor/update_root.sh without prompting for sudo")
-    p.add_argument("--bench-mako", action="store_true", help="Run a short MAKO FG GPU micro-benchmark at the device's native resolution")
-    fmt = p.add_mutually_exclusive_group()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw = list(sys.argv[1:] if argv is None else argv)
+
+    # Shorthand ergonomics: `steamos-tune [host] [audit-flags]` -> `steamos-tune audit ...`
+    if not raw:
+        raw = ["audit"]
+    elif raw[0] not in (*SUBCOMMANDS, "-h", "--help", "-V", "--version"):
+        raw = ["audit", *raw]
+
+    top = argparse.ArgumentParser(
+        prog="steamos-tune",
+        description="Turnkey SSH bootstrapper, optimizer, updater, and auditor for Steam Deck, SteamOS/Bazzite handhelds, and Linux gaming rigs.",
+    )
+    top.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    sub = top.add_subparsers(dest="command", required=True)
+
+    # 1. `audit`
+    p_audit = sub.add_parser(
+        "audit",
+        help="Fast read-only diagnostic audit (default shorthand: `steamos-tune <host>`)",
+    )
+    _add_ssh_args(p_audit)
+    p_audit.add_argument("--check-updates", action="store_true", help="Compare installed MAKO/Decky/GE-Proton/HelixSR Manager/Heroic against latest GitHub releases")
+    p_audit.add_argument("--apply-updates", action="store_true", help="Alias for `steamos-tune update`")
+    p_audit.add_argument("--dry-run", action="store_true", help="With --apply-updates, print the update plan without making any changes")
+    p_audit.add_argument("--no-root", action="store_true", help="With --apply-updates, stage root steps without prompting for sudo")
+    p_audit.add_argument("--bench-mako", action="store_true", help="Run a short MAKO FG GPU micro-benchmark at the device's native resolution")
+    fmt = p_audit.add_mutually_exclusive_group()
     fmt.add_argument("--json", dest="as_json", action="store_true", help="Output full telemetry + hardware profile + findings as JSON")
     fmt.add_argument("--markdown", action="store_true", help="Output report as Markdown")
-    p.add_argument("-o", "--out", help="Write report to a file in addition to stdout (ANSI colors stripped)")
-    p.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also honors NO_COLOR)")
-    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
-    return p.parse_args(argv)
+    p_audit.add_argument("-o", "--out", help="Write report to a file in addition to stdout (ANSI colors stripped)")
+    p_audit.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also honors NO_COLOR)")
+
+    # 2. `setup`
+    p_setup = sub.add_parser(
+        "setup",
+        help="Turnkey idempotent stack bootstrapper (Decky, MAKO 3-layer, HelixSR, GE-Proton, sysctl, scx_lavd)",
+    )
+    _add_ssh_args(p_setup)
+    p_setup.add_argument("--dry-run", action="store_true", help="Preview turnkey setup plan without touching the remote device")
+    p_setup.add_argument("--no-root", action="store_true", help="Run user-space setup and stage ~/.local/share/steamos-tune/setup_root.sh without prompting for sudo")
+    p_setup.add_argument("--only", help="Comma-separated subset of components: decky,mako,helixsr,proton,sysctl")
+    p_setup.add_argument("--remove-conflicts", action="store_true", help="Backup and remove conflicting Decky LSFG-VK / redundant Decky OptiScaler plugins")
+    p_setup.add_argument("--set-default-proton", action="store_true", help="Configure installed GE-Proton as Steam's global default in config.vdf (requires Steam stopped)")
+    p_setup.add_argument("--json", dest="as_json", action="store_true", help="Emit dry-run setup plan as JSON")
+
+    # 3. `optimize`
+    p_opt = sub.add_parser(
+        "optimize",
+        help="Backup-first hardware-aware MAKO profile & per-game graphics optimizer (with --rollback)",
+    )
+    _add_ssh_args(p_opt)
+    p_opt.add_argument("--dry-run", action="store_true", help="Preview planned file optimizations without writing any changes")
+    p_opt.add_argument("--only", help="Comma-separated subset of targets: mako-profiles,games,launch-options")
+    p_opt.add_argument("--list-backups", action="store_true", help="List available backup snapshots under ~/.local/share/steamos-tune/backups/")
+    p_opt.add_argument("--rollback", metavar="BACKUP_ID", help="Restore files from a backup snapshot ID (or `latest`)")
+    p_opt.add_argument("--json", dest="as_json", action="store_true", help="Output optimization or backup report as JSON")
+
+    # 4. `update`
+    p_upd = sub.add_parser(
+        "update",
+        help="Incremental stack updater (GE-Proton, MAKO 3-layer + shaders, HelixSR Manager, OptiScaler.ini drift, sysctl, Flatpaks)",
+    )
+    _add_ssh_args(p_upd)
+    p_upd.add_argument("--dry-run", action="store_true", help="Print the incremental update plan without making any changes")
+    p_upd.add_argument("--no-root", action="store_true", help="Run user-space updates and stage ~/.local/share/steamos-tune/update_root.sh without prompting for sudo")
+    p_upd.add_argument("--json", dest="as_json", action="store_true", help="Emit dry-run update plan as JSON")
+
+    args = top.parse_args(raw)
+
+    # Eagerly validate `--only` before opening any SSH connections
+    try:
+        if args.command == "setup" and args.only:
+            parse_setup_only(args.only)
+        elif args.command == "optimize" and args.only:
+            parse_optimize_only(args.only)
+    except ValueError as exc:
+        top.error(str(exc))
+
+    return args
+
+
+def _collect_with_optional_upstream(args: argparse.Namespace, want_upstream: bool, bench_mako: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, str]] | None]:
+    upstream: dict[str, dict[str, str]] | None = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        up_fut = pool.submit(fetch_upstream_versions) if want_upstream else None
+        data = run_remote_collector(
+            host=args.host,
+            key=args.key,
+            known_hosts=args.known_hosts,
+            port=args.port,
+            timeout=args.timeout,
+            bench_mako=bench_mako,
+            batch_mode=args.batch,
+        )
+        if up_fut is not None:
+            upstream = up_fut.result()
+    return data, upstream
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1407,31 +1481,84 @@ def main(argv: list[str] | None = None) -> int:
             pass
 
     args = parse_args(argv)
-    want_upstream = bool(args.check_updates or args.apply_updates)
+    cmd = args.command
 
-    # Overlap GitHub release checks with SSH telemetry collection for minimum wall-clock latency
-    upstream: dict[str, dict[str, str]] | None = None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        up_fut = pool.submit(fetch_upstream_versions) if want_upstream else None
+    # Fast single-SSH path for `optimize --list-backups` and `optimize --rollback`
+    if cmd == "optimize" and (args.list_backups or args.rollback):
         try:
-            data = run_remote_collector(
+            return run_optimize(
                 host=args.host,
                 key=args.key,
                 known_hosts=args.known_hosts,
                 port=args.port,
                 timeout=args.timeout,
-                bench_mako=args.bench_mako,
+                hw=None,
+                only=args.only,
+                dry_run=args.dry_run,
+                list_backups=args.list_backups,
+                rollback_id=args.rollback,
                 batch_mode=args.batch,
+                as_json=args.as_json,
             )
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-        if up_fut is not None:
-            upstream = up_fut.result()
+
+    want_upstream = cmd in ("setup", "update") or (cmd == "audit" and bool(args.check_updates or args.apply_updates))
+    bench_mako = bool(getattr(args, "bench_mako", False))
+
+    try:
+        data, upstream = _collect_with_optional_upstream(args, want_upstream=want_upstream, bench_mako=bench_mako)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     hw = resolve_hardware_profile(data.get("system", {}))
 
-    if args.apply_updates:
+    if cmd == "setup":
+        try:
+            return run_setup(
+                host=args.host,
+                key=args.key,
+                known_hosts=args.known_hosts,
+                port=args.port,
+                timeout=args.timeout,
+                data=data,
+                hw=hw,
+                upstream=upstream or {},
+                only=args.only,
+                remove_conflicts=args.remove_conflicts,
+                set_default_proton=args.set_default_proton,
+                dry_run=args.dry_run,
+                skip_root=args.no_root,
+                batch_mode=args.batch,
+                as_json=args.as_json,
+            )
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if cmd == "optimize":
+        try:
+            return run_optimize(
+                host=args.host,
+                key=args.key,
+                known_hosts=args.known_hosts,
+                port=args.port,
+                timeout=args.timeout,
+                hw=hw,
+                only=args.only,
+                dry_run=args.dry_run,
+                list_backups=False,
+                rollback_id=None,
+                batch_mode=args.batch,
+                as_json=args.as_json,
+            )
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if cmd == "update" or (cmd == "audit" and args.apply_updates):
         rc = apply_updates(
             host=args.host,
             key=args.key,
@@ -1444,20 +1571,24 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             skip_root=args.no_root,
             batch_mode=args.batch,
+            as_json=bool(getattr(args, "as_json", False)) if cmd == "update" else False,
         )
-        if rc != 0 or args.dry_run:
+        if rc != 0 or args.dry_run or cmd == "update":
             return rc
-        # Re-collect after updates to show verified post-update audit
-        data = run_remote_collector(
-            host=args.host,
-            key=args.key,
-            known_hosts=args.known_hosts,
-            port=args.port,
-            timeout=args.timeout,
-            bench_mako=args.bench_mako,
-            batch_mode=args.batch,
-        )
-        hw = resolve_hardware_profile(data.get("system", {}))
+        try:
+            data = run_remote_collector(
+                host=args.host,
+                key=args.key,
+                known_hosts=args.known_hosts,
+                port=args.port,
+                timeout=args.timeout,
+                bench_mako=bench_mako,
+                batch_mode=args.batch,
+            )
+            hw = resolve_hardware_profile(data.get("system", {}))
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     findings = evaluate_findings(data, hw=hw, upstream=upstream)
 
