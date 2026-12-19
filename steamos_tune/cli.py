@@ -1847,6 +1847,23 @@ def scan_mangohud_configs(
     return results
 
 
+def is_optiscaler_verbose_logging(log_to_file: Any, log_level: Any) -> bool:
+    """
+    Return True when `OptiScaler.ini` has file logging enabled (`LogToFile=true`) at a
+    verbose level (`0`=Trace, `1`=Debug, `2`=Info, `auto`, or empty). Levels `3` (Warning)
+    and `4` (Error) are quiet and return False.
+    """
+    if str(log_to_file or "").strip().lower() != "true":
+        return False
+    raw_ll = str(log_level if log_level is not None else "").strip().lower()
+    if raw_ll in ("", "auto", "trace", "debug", "info"):
+        return True
+    try:
+        return int(raw_ll) <= 2
+    except ValueError:
+        return False
+
+
 def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | None:
     """
     Detect `VAR=val` environment assignments placed AFTER a wrapper executable
@@ -2304,26 +2321,21 @@ def evaluate_findings(
         verbose_optis = []
         watermark_optis = []
         for o in optis:
-            ltf = (o.get("log_to_file") or "").strip().lower() == "true"
-            try:
-                llv = int(str(o.get("log_level") or "0").strip())
-            except ValueError:
-                llv = 0
-            if ltf and llv >= 2:
+            if is_optiscaler_verbose_logging(o.get("log_to_file"), o.get("log_level")):
                 verbose_optis.append(o["path"])
             if (o.get("watermark") or "").strip().lower() == "true":
                 watermark_optis.append(o["path"])
         if verbose_optis or watermark_optis:
             issues = []
             if verbose_optis:
-                issues.append(f"verbose disk logging (`LogToFile=true`, `LogLevel>=2`) in {', '.join(verbose_optis)}")
+                issues.append(f"verbose disk logging (`LogToFile=true`, `LogLevel<=2` Trace/Debug/Info) in {', '.join(verbose_optis)}")
             if watermark_optis:
                 issues.append(f"debug watermark (`Fsr4EnableWatermark=true`) in {', '.join(watermark_optis)}")
             add(
                 "WARN",
                 "OptiScaler",
                 f"Active OptiScaler debug overhead: {'; '.join(issues)}.",
-                "Set `LogToFile=false` (or `LogLevel=0`) and `Fsr4EnableWatermark=false` in OptiScaler.ini.",
+                "Set `LogToFile=false` (or `LogLevel=3` / `4` for Warning/Error only) and `Fsr4EnableWatermark=false` in OptiScaler.ini.",
             )
 
     launch_entries: list[tuple[str, str]] = [

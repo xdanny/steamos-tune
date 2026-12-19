@@ -704,17 +704,52 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         d["games"]["optiscaler"] = [
             # Backup path must be ignored completely (even with drifted dx12="dlss")
             {"path": "~/Games/CP2077/HelixSR-Scaler-backup/OptiScaler.ini", "dx12": "dlss", "dx11": "auto", "fsr_index": "2"},
-            # Active game with verbose logging + watermark
+            # Active game with verbose logging (LogLevel=2 Info; 0=Trace, 1=Debug, 2=Info) + watermark
             {
                 "path": "~/Games/CP2077/bin/x64/OptiScaler.ini",
                 "dx12": "ffx",
                 "dx11": "auto",
                 "fsr_index": "0",
                 "log_to_file": "true",
-                "log_level": "3",
+                "log_level": "2",
                 "watermark": "true",
             },
+            # Quiet warning/error levels (LogLevel=3 Warning, LogLevel=4 Error) and LogToFile=false must NOT flag verbose logging
+            {
+                "path": "~/Games/RDR2/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "true",
+                "log_level": "3",
+                "watermark": "false",
+            },
+            {
+                "path": "~/Games/Witcher3/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "true",
+                "log_level": "4",
+                "watermark": "false",
+            },
+            {
+                "path": "~/Games/Sekiro/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "false",
+                "log_level": "0",
+                "watermark": "false",
+            },
         ]
+        # Direct unit checks across OptiScaler LogLevel enum (0=Trace, 1=Debug, 2=Info, 3=Warning, 4=Error, auto)
+        for lvl in ("0", "1", "2", "auto", ""):
+            self.assertTrue(cli.is_optiscaler_verbose_logging("true", lvl), f"Expected verbose for LogLevel={lvl!r}")
+            self.assertFalse(cli.is_optiscaler_verbose_logging("false", lvl), f"Expected quiet when LogToFile=false (lvl={lvl!r})")
+        for quiet_lvl in ("3", "4"):
+            self.assertFalse(cli.is_optiscaler_verbose_logging("true", quiet_lvl), f"Expected quiet for LogLevel={quiet_lvl!r}")
+
         findings = cli.evaluate_findings(d, self.deck_hw)
         # HelixSR must still report OK because the drifted entry was inside HelixSR-Scaler-backup!
         self.assertTrue(any(f["area"] == "HelixSR" and f["severity"] == "OK" for f in findings))
@@ -733,11 +768,37 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertEqual(len(mr_msgs), 1)
         self.assertIn("wrapper format drifted (`v1` vs expected `v2`)", mr_msgs[0])
         self.assertNotIn("-12s", mr_msgs[0])
-        # OptiScaler orphan WARN + single concise verbose/watermark WARN
-        opti_warns = [f["message"] for f in findings if f["area"] == "OptiScaler" and f["severity"] == "WARN"]
+        # OptiScaler orphan WARN + single concise verbose/watermark WARN (only CP2077 flagged, NOT RDR2/Witcher3/Sekiro)
+        opti_warns = [f for f in findings if f["area"] == "OptiScaler" and f["severity"] == "WARN"]
         self.assertEqual(len(opti_warns), 2)
-        self.assertTrue(any("Orphaned OptiScaler" in m for m in opti_warns))
-        self.assertTrue(any("verbose disk logging" in m and "debug watermark" in m for m in opti_warns))
+        self.assertTrue(any("Orphaned OptiScaler" in f["message"] for f in opti_warns))
+        dbg_warns = [f for f in opti_warns if "verbose disk logging" in f["message"]]
+        self.assertEqual(len(dbg_warns), 1)
+        self.assertIn("CP2077", dbg_warns[0]["message"])
+        self.assertIn("debug watermark", dbg_warns[0]["message"])
+        self.assertNotIn("RDR2", dbg_warns[0]["message"])
+        self.assertNotIn("Witcher3", dbg_warns[0]["message"])
+        self.assertNotIn("Sekiro", dbg_warns[0]["message"])
+        self.assertIn("LogLevel=3", dbg_warns[0]["fix"])
+        self.assertNotIn("LogLevel=0", dbg_warns[0]["fix"])
+
+        # Also verify evaluate_findings flags LogLevel=0, 1, auto and stays quiet when only LogLevel=3/4 exist
+        for verbose_lvl in ("0", "1", "auto"):
+            d_v = copy.deepcopy(self.deck_data)
+            d_v["games"]["optiscaler"] = [
+                {"path": "~/Games/Test/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "true", "log_level": verbose_lvl, "watermark": "false"}
+            ]
+            f_v = cli.evaluate_findings(d_v, self.deck_hw)
+            self.assertTrue(any(f["area"] == "OptiScaler" and f["severity"] == "WARN" and "verbose disk logging" in f["message"] for f in f_v), verbose_lvl)
+
+        d_q = copy.deepcopy(self.deck_data)
+        d_q["games"]["optiscaler"] = [
+            {"path": "~/Games/Quiet3/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "true", "log_level": "3", "watermark": "false"},
+            {"path": "~/Games/Quiet4/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "true", "log_level": "4", "watermark": "false"},
+            {"path": "~/Games/Off/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "false", "log_level": "0", "watermark": "false"},
+        ]
+        f_q = cli.evaluate_findings(d_q, self.deck_hw)
+        self.assertFalse(any(f["area"] == "OptiScaler" and f["severity"] == "WARN" for f in f_q))
 
 
 if __name__ == "__main__":
