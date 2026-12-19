@@ -257,6 +257,94 @@ class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
             self.assertEqual(dotfile_conf.read_bytes(), orig_bytes)
             self.assertEqual(mako_link.read_bytes(), orig_bytes)
 
+    def test_symlinked_vdf_and_user_reg_with_custom_basenames_enforce_rollback_process_guards(self) -> None:
+        hw = resolve_hardware_profile({"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002"})
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # Dotfile targets intentionally lack `.vdf` / `user.reg` suffixes!
+            dot_vdf = home / "dotfiles/steam-localconfig-blob"
+            dot_reg = home / "dotfiles/got-wine-registry-blob"
+            dot_vdf.parent.mkdir(parents=True)
+            orig_vdf = b'"apps"\n{\n"814380"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n}\n'
+            orig_reg = b"[Software\\\\Sucker Punch Productions\\\\Ghost of Tsushima\\\\Graphics]\n\"VSync\"=dword:00000001\n"
+            dot_vdf.write_bytes(orig_vdf)
+            dot_reg.write_bytes(orig_reg)
+
+            vdf_link = home / ".local/share/Steam/userdata/12345/config/localconfig.vdf"
+            reg_link = home / ".local/share/Steam/steamapps/compatdata/2215430/pfx/user.reg"
+            vdf_link.parent.mkdir(parents=True)
+            reg_link.parent.mkdir(parents=True)
+            try:
+                vdf_link.symlink_to(dot_vdf)
+                reg_link.symlink_to(dot_reg)
+            except OSError as exc:
+                self.skipTest(f"OS symlink privilege unavailable: {exc}")
+
+            res = optimizer.execute_local_optimize(
+                hw, home_dir=home, dry_run=False, wineserver_running=False, steam_running=False
+            )
+            self.assertIsNotNone(res["backup_id"])
+            self.assertTrue(vdf_link.is_symlink())
+            self.assertTrue(reg_link.is_symlink())
+
+            # Rollback MUST refuse if Steam is running (even though dot_vdf has no .vdf suffix!)
+            with self.assertRaisesRegex(RuntimeError, "Steam VDF"):
+                optimizer.execute_local_rollback(
+                    res["backup_id"], home_dir=home, wineserver_running=False, steam_running=True
+                )
+
+            # Rollback MUST refuse if wineserver is running (even though dot_reg has no user.reg suffix!)
+            with self.assertRaisesRegex(RuntimeError, "wineserver"):
+                optimizer.execute_local_rollback(
+                    res["backup_id"], home_dir=home, wineserver_running=True, steam_running=False
+                )
+
+            # Once both Steam and wineserver are stopped, rollback restores both targets cleanly & preserves symlinks
+            rb = optimizer.execute_local_rollback(
+                res["backup_id"], home_dir=home, wineserver_running=False, steam_running=False
+            )
+            self.assertEqual(rb["backup_id"], res["backup_id"])
+            self.assertTrue(vdf_link.is_symlink())
+            self.assertTrue(reg_link.is_symlink())
+            self.assertEqual(dot_vdf.read_bytes(), orig_vdf)
+            self.assertEqual(dot_reg.read_bytes(), orig_reg)
+
+    def test_optimize_report_non_contradictory_skip_details_and_only_scope(self) -> None:
+        hw = resolve_hardware_profile({"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002"})
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            vdf_p = home / ".local/share/Steam/userdata/12345/config/localconfig.vdf"
+            vdf_p.parent.mkdir(parents=True)
+            vdf_p.write_bytes(b'"apps"\n{\n"814380"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n}\n')
+
+            res = optimizer.execute_local_optimize(
+                hw, home_dir=home, dry_run=True, wineserver_running=False, steam_running=True
+            )
+            self.assertEqual(res["changes"], [])
+            self.assertEqual(len(res["skipped"]), 1)
+            self.assertEqual(len(res["skipped_details"]), 1)
+            self.assertIn("removed `~/lsfg`", res["skipped"][0])
+            self.assertEqual(
+                res["skipped_details"][0]["pending_changes"],
+                ["Steam app `814380` LaunchOptions: removed `~/lsfg`"],
+            )
+
+            report_skip = optimizer.format_optimize_report(
+                hw_name=hw.display_name, host="deck@192.168.0.228", res=res, only=None, dry_run=True
+            )
+            self.assertNotIn("already optimal", report_skip)
+            self.assertIn("No immediate changes to apply (1 pending item(s) skipped -- see below).", report_skip)
+            self.assertIn("- pending: Steam app `814380` LaunchOptions: removed `~/lsfg`", report_skip)
+
+            res_clean = optimizer.execute_local_optimize(
+                hw, only="mako-profiles", home_dir=home, dry_run=True, wineserver_running=False, steam_running=True
+            )
+            report_only = optimizer.format_optimize_report(
+                hw_name=hw.display_name, host="deck@192.168.0.228", res=res_clean, only="mako-profiles", dry_run=True
+            )
+            self.assertIn("All checked MAKO profiles are already optimal!", report_only)
+            self.assertNotIn("launch options", report_only)
+
 
 if __name__ == "__main__":
     unittest.main()
