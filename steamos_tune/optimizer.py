@@ -667,7 +667,7 @@ def execute_local_list_backups(home_dir: str | os.PathLike[str] | None = None) -
                     "created_at": mf.get("created_at") or "",
                     "command": mf.get("command") or "optimize",
                     "file_count": len(mf.get("files") or []),
-                    "files": [f.get("original_path") for f in (mf.get("files") or [])],
+                    "files": [f.get("logical_path") or f.get("original_path") for f in (mf.get("files") or [])],
                 })
                 continue
             except Exception:
@@ -682,6 +682,36 @@ def execute_local_list_backups(home_dir: str | os.PathLike[str] | None = None) -
                 "files": bak_files,
             })
     return snapshots
+
+
+def _classify_config_guard_kind(logical_path: str | os.PathLike[str], resolved_path: str | os.PathLike[str], category: str = "") -> str:
+    for p in (logical_path, resolved_path):
+        name = Path(p).name.lower()
+        if name in ("user.reg", "system.reg", "userdef.reg") or name.endswith(".reg"):
+            return "wine_reg"
+        if name.endswith(".vdf"):
+            return "steam_vdf"
+    return category or "file"
+
+
+def _entry_needs_wineserver_stopped(entry: dict[str, Any]) -> bool:
+    if entry.get("kind") == "wine_reg":
+        return True
+    for key in ("logical_path", "original_path"):
+        val = str(entry.get(key) or "").lower()
+        if val.endswith(("user.reg", "system.reg", "userdef.reg", ".reg")):
+            return True
+    return False
+
+
+def _entry_needs_steam_stopped(entry: dict[str, Any]) -> bool:
+    if entry.get("kind") == "steam_vdf":
+        return True
+    for key in ("logical_path", "original_path"):
+        val = str(entry.get(key) or "").lower()
+        if val.endswith(".vdf"):
+            return True
+    return False
 
 
 def execute_local_rollback(
@@ -715,9 +745,9 @@ def execute_local_rollback(
     ws_active = _is_proc_running("wineserver") if wineserver_running is None else wineserver_running
     st_active = _is_proc_running("steam") if steam_running is None else steam_running
 
-    if any(str(f.get("original_path", "")).endswith("user.reg") for f in files) and ws_active and not dry_run:
+    if any(_entry_needs_wineserver_stopped(f) for f in files) and ws_active and not dry_run:
         raise RuntimeError("Cannot restore Wine `user.reg` while `wineserver` is running. Exit running Proton games first.")
-    if any(str(f.get("original_path", "")).endswith((".vdf",)) for f in files) and st_active and not dry_run:
+    if any(_entry_needs_steam_stopped(f) for f in files) and st_active and not dry_run:
         raise RuntimeError("Cannot restore Steam VDF config while `steam` is running. Run `steam -shutdown` in Desktop Mode first.")
 
     restored: list[str] = []
@@ -762,6 +792,17 @@ def execute_local_optimize(
 
     pending_writes: list[tuple[Path, bytes, list[str], str]] = []  # (path, new_bytes, changes, category)
     skipped: list[str] = []
+    skipped_details: list[dict[str, Any]] = []
+
+    def record_skip(label_path: str, raw_path: Path, category: str, reason: str, diffs: list[str]) -> None:
+        preview = "; ".join(diffs)
+        skipped.append(f"Skipped {label_path} ({len(diffs)} pending change(s): {preview}): {reason}.")
+        skipped_details.append({
+            "path": str(raw_path),
+            "category": category,
+            "reason": reason,
+            "pending_changes": list(diffs),
+        })
 
     # 1. MAKO profiles (`~/.config/mako-render/conf.toml`)
     if "mako-profiles" in selected:
@@ -832,7 +873,7 @@ def execute_local_optimize(
             new_txt, diffs = tune_got_user_reg(txt, hw)
             if diffs:
                 if ws_active:
-                    skipped.append(f"Skipped Ghost of Tsushima `{p}` ({len(diffs)} change(s)): `wineserver` is running.")
+                    record_skip(f"Ghost of Tsushima `{p}`", p, "games", "`wineserver` is running", diffs)
                 else:
                     pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
@@ -842,7 +883,7 @@ def execute_local_optimize(
             new_txt, diffs = tune_ninesols_user_reg(txt, hw)
             if diffs:
                 if ws_active:
-                    skipped.append(f"Skipped Nine Sols `{p}` ({len(diffs)} change(s)): `wineserver` is running.")
+                    record_skip(f"Nine Sols `{p}`", p, "games", "`wineserver` is running", diffs)
                 else:
                     pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
@@ -857,8 +898,12 @@ def execute_local_optimize(
             new_txt, diffs = tune_localconfig_vdf(txt)
             if diffs:
                 if st_active:
-                    skipped.append(
-                        f"Skipped `{vp}` ({len(diffs)} stale LaunchOptions fix(es)): Steam is running (`steam -shutdown` in Desktop Mode first)."
+                    record_skip(
+                        f"`{vp}`",
+                        vp,
+                        "launch-options",
+                        "Steam is running (`steam -shutdown` in Desktop Mode first)",
+                        diffs,
                     )
                 else:
                     pending_writes.append((vp, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "launch-options"))
@@ -871,9 +916,11 @@ def execute_local_optimize(
     if dry_run or not pending_writes:
         return {
             "dry_run": dry_run,
+            "selected": sorted(selected),
             "backup_id": None,
             "changes": planned_changes,
             "skipped": skipped,
+            "skipped_details": skipped_details,
             "mako_validated": None,
         }
 
@@ -895,15 +942,19 @@ def execute_local_optimize(
     resolved_writes: list[tuple[Path, bytes]] = []
 
     for idx, (target_p, new_bytes, _diffs, cat) in enumerate(pending_writes):
-        # Resolve symlinks first so dotfile symlinks stay intact across optimize & rollback
+        # Preserve both logical path (for process-stopped guards) and resolved target (so dotfile symlinks stay intact)
+        logical_p = Path(os.path.abspath(target_p))
         real_target = target_p.resolve()
-        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", real_target.name).strip("_")
+        guard_kind = _classify_config_guard_kind(logical_p, real_target, cat)
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", logical_p.name).strip("_")
         bak_name = f"{idx:02d}_{safe_slug}.bak"
         bak_file = bdir / bak_name
         shutil.copy2(real_target, bak_file)
         st_mode = real_target.stat().st_mode & 0o777
         manifest_files.append({
             "original_path": str(real_target),
+            "logical_path": str(logical_p),
+            "kind": guard_kind,
             "backup_name": bak_name,
             "mode": st_mode,
         })
@@ -946,9 +997,11 @@ def execute_local_optimize(
 
     return {
         "dry_run": False,
+        "selected": sorted(selected),
         "backup_id": stamp,
         "changes": planned_changes,
         "skipped": skipped,
+        "skipped_details": skipped_details,
         "mako_validated": mako_validated,
     }
 
@@ -1085,27 +1138,69 @@ def run_optimize(
         return 0
 
     hw_name = hw_dict.get("display_name") or host
-    print(f"=== steamos-tune :: Optimization {'Plan' if dry_run else 'Report'} ({hw_name}) ===")
-    changes = res.get("changes") or []
-    if not changes:
-        print("All checked MAKO profiles, game configs, and launch options are already optimal!")
-    else:
-        for entry in changes:
-            print(f"  File: {entry['path']}")
-            for c in entry["changes"]:
-                print(f"    - {c}")
+    print(format_optimize_report(hw_name=hw_name, host=host, res=res, only=only, dry_run=dry_run))
+    return 0
 
-    for sk in res.get("skipped") or []:
-        print(f"  [SKIP] {sk}")
+
+_SCOPE_LABELS: dict[str, str] = {
+    "mako-profiles": "MAKO profiles",
+    "games": "game configs",
+    "launch-options": "launch options",
+}
+
+
+def format_optimize_report(
+    hw_name: str,
+    host: str,
+    res: dict[str, Any],
+    only: str | None = None,
+    dry_run: bool = False,
+) -> str:
+    """Render a clear, non-contradictory terminal report for `steamos-tune optimize`."""
+    selected = parse_optimize_only(only)
+    labels = [_SCOPE_LABELS[k] for k in VALID_OPTIMIZE_COMPONENTS if k in selected]
+    if len(labels) == 1:
+        scope_str = labels[0]
+    elif len(labels) == 2:
+        scope_str = f"{labels[0]} and {labels[1]}"
+    else:
+        scope_str = f"{', '.join(labels[:-1])}, and {labels[-1]}"
+
+    lines = [f"=== steamos-tune :: Optimization {'Plan' if dry_run else 'Report'} ({hw_name}) ==="]
+    changes = res.get("changes") or []
+    skipped = res.get("skipped") or []
+    skipped_details = res.get("skipped_details") or []
+
+    if changes:
+        for entry in changes:
+            lines.append(f"  File: {entry['path']}")
+            for c in entry["changes"]:
+                lines.append(f"    - {c}")
+    elif skipped or skipped_details:
+        n_skip = len(skipped_details) or len(skipped)
+        lines.append(f"No immediate changes to apply ({n_skip} pending item(s) skipped -- see below).")
+    else:
+        lines.append(f"All checked {scope_str} are already optimal!")
+
+    if skipped_details:
+        for sd in skipped_details:
+            lines.append(f"  [SKIP] {sd['path']} ({sd['reason']})")
+            for pc in sd.get("pending_changes") or []:
+                lines.append(f"    - pending: {pc}")
+    else:
+        for sk in skipped:
+            lines.append(f"  [SKIP] {sk}")
 
     if dry_run:
-        print("\n[DRY-RUN] No changes were made on the remote device.")
+        lines.append("")
+        lines.append("[DRY-RUN] No changes were made on the remote device.")
     elif res.get("backup_id"):
-        print(f"\nBackup snapshot saved: `{res['backup_id']}`")
-        print(f"Rollback anytime with: steamos-tune optimize {host} --rollback {res['backup_id']}")
+        lines.append("")
+        lines.append(f"Backup snapshot saved: `{res['backup_id']}`")
+        lines.append(f"Rollback anytime with: steamos-tune optimize {host} --rollback {res['backup_id']}")
         if res.get("mako_validated"):
-            print("MAKO validation      : `mako-cli validate` OK")
-    return 0
+            lines.append("MAKO validation      : `mako-cli validate` OK")
+    return "\n".join(lines)
 
 
 def _remote_entrypoint() -> int:

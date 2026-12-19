@@ -1232,6 +1232,15 @@ def _na(val: Any) -> str:
     return str(val)
 
 
+def _fmt_ms(val: Any) -> str:
+    if val is None or val == "":
+        return "n/a"
+    try:
+        return f"{float(val):.2f}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
 def _md_esc(val: Any) -> str:
     return _na(val).replace("|", "\\|").replace("`", "'")
 
@@ -1297,7 +1306,7 @@ def render_markdown(
             "| --- | ---: | ---: |",
         ]
         for b in data["mako_benchmark"]:
-            lines.append(f"| `{_md_esc(b.get('mode'))}` | `{_md_esc(b.get('flow_scale'))}` | **{_na(b.get('avg_gpu_ms'))} ms** |")
+            lines.append(f"| `{_md_esc(b.get('mode'))}` | `{_md_esc(b.get('flow_scale'))}` | **{_fmt_ms(b.get('avg_gpu_ms'))} ms** |")
 
     lines += ["", "## Findings & Recommendations"]
     order = {"ACTION": 0, "WARN": 1, "INFO": 2, "OK": 3}
@@ -1380,7 +1389,7 @@ def render_terminal(
         out.append("")
         out.append(c("1", f"MAKO FG GPU Benchmark ({b0['width']}x{b0['height']}, 2x):"))
         for b in data["mako_benchmark"]:
-            out.append(f"  - {_na(b.get('mode')):<10} @ flow {_na(b.get('flow_scale'))}: {_na(b.get('avg_gpu_ms'))} ms/frame")
+            out.append(f"  - {_na(b.get('mode')):<10} @ flow {_na(b.get('flow_scale'))}: {_fmt_ms(b.get('avg_gpu_ms'))} ms/frame")
 
     out.append("")
     out.append(c("1", "Audit Findings:"))
@@ -1412,6 +1421,37 @@ def _add_ssh_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("-p", "--port", type=int, default=None, help="SSH port (default: 22)")
     p.add_argument("--timeout", type=int, default=10, help="SSH connect timeout in seconds (default: 10)")
     p.add_argument("--batch", action="store_true", help="Force SSH BatchMode=yes (fail instead of prompting for passwords)")
+
+
+_SSH_OPT_HINTS: dict[str, str] = {
+    "userknownhostsfile": "Use `--known-hosts <path>` instead.",
+    "globalknownhostsfile": "Use `--known-hosts <path>` instead.",
+    "identityfile": "Use `-i <key>` / `--key <key>` instead.",
+    "port": "Use `-p <port>` / `--port <port>` instead.",
+    "connecttimeout": "Use `--timeout <seconds>` instead.",
+    "batchmode": "Use `--batch` instead.",
+}
+
+_SSH_KNOWN_OPTS = set(_SSH_OPT_HINTS) | {
+    "stricthostkeychecking",
+    "identitiesonly",
+    "user",
+    "hostname",
+    "proxyjump",
+    "proxycommand",
+    "controlmaster",
+    "controlpath",
+    "controlpersist",
+    "loglevel",
+    "passwordauthentication",
+    "pubkeyauthentication",
+    "preferredauthentications",
+    "checkhostip",
+    "serveraliveinterval",
+    "serveralivecountmax",
+    "compression",
+    "forwardagent",
+}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1484,7 +1524,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     args = top.parse_args(raw)
 
-    # Eagerly validate `--only` before opening any SSH connections
+    # Eagerly validate `--only` and `-o` / `--out` before opening any SSH connections
+    out_val = getattr(args, "out", None)
+    if out_val and "=" in out_val:
+        opt_key, _opt_rest = out_val.split("=", 1)
+        norm_key = opt_key.strip().lower()
+        if norm_key in _SSH_KNOWN_OPTS:
+            hint = _SSH_OPT_HINTS.get(
+                norm_key,
+                "Configure custom OpenSSH options in `~/.ssh/config` (or use `--known-hosts`, `-i`, `-p`, `--timeout`, `--batch`).",
+            )
+            top.error(
+                f"`-o` / `--out` sets the report output file path, not an SSH `-o {opt_key.strip()}=...` option. {hint}"
+            )
+
     try:
         if args.command == "setup" and args.only:
             parse_setup_only(args.only)

@@ -344,6 +344,42 @@ class TestRenderersAndCli(unittest.TestCase):
         code = compile(cli.REMOTE_COLLECTOR_PY, "<REMOTE_COLLECTOR_PY>", "exec")
         self.assertIsNotNone(code)
 
+    def test_ssh_dash_o_option_muscle_memory_guard_fails_fast(self) -> None:
+        for bad_opt, expected_hint in (
+            ("UserKnownHostsFile=/tmp/kh", "--known-hosts"),
+            ("IdentityFile=/tmp/id_ed25519", "-i"),
+            ("Port=2222", "-p"),
+            ("StrictHostKeyChecking=no", "OpenSSH"),
+        ):
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.parse_args(["-o", bad_opt, "deck@192.168.0.228"])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn(expected_hint, err_buf.getvalue())
+
+        # Valid output file paths must still parse cleanly
+        ok_args = cli.parse_args(["-o", "audit-report.md", "--markdown", "deck@192.168.0.228"])
+        self.assertEqual(ok_args.out, "audit-report.md")
+
+    def test_bench_mako_two_decimal_formatting(self) -> None:
+        data = _healthy_deck_data()
+        data["mako_benchmark"] = [
+            {"width": 1280, "height": 800, "mode": "quality", "flow_scale": 1.0, "avg_gpu_ms": 4.08},
+            {"width": 1280, "height": 800, "mode": "balanced", "flow_scale": 0.8, "avg_gpu_ms": 2.8},
+            {"width": 1280, "height": 800, "mode": "balanced", "flow_scale": 0.7, "avg_gpu_ms": 2.37},
+        ]
+        hw = resolve_hardware_profile(data["system"])
+        findings = cli.evaluate_findings(data, hw)
+
+        term = cli.render_terminal("deck@192.168.0.228", data, hw, findings, no_color=True)
+        md = cli.render_markdown("deck@192.168.0.228", data, hw, findings)
+
+        self.assertIn("2.80 ms/frame", term)
+        self.assertNotIn("2.8 ms/frame", term)
+        self.assertIn("**2.80 ms**", md)
+        self.assertNotIn("**2.8 ms**", md)
+
 
 if __name__ == "__main__":
     unittest.main()
