@@ -23,10 +23,10 @@
     }
 
     #s2-terminal-canvas {
-      padding: 64px 88px 28px 88px;
+      padding: 68px 88px 28px 88px;
       display: flex;
       flex-direction: column;
-      gap: 11px;
+      gap: 12px;
       font-size: 28px;
       line-height: 1.42;
       letter-spacing: -0.015em;
@@ -41,9 +41,9 @@
       align-items: center;
     }
 
-    .col-tag {
+    .col-chk {
       display: inline-block;
-      width: 9.5ch;
+      width: 4ch;
       flex-shrink: 0;
     }
 
@@ -53,28 +53,16 @@
       flex-shrink: 0;
     }
 
-    .col-chk {
-      display: inline-block;
-      width: 4ch;
-      flex-shrink: 0;
-    }
-
-    .col-app-key {
-      display: inline-block;
-      width: 9ch;
-      flex-shrink: 0;
-    }
-
     .s2-hidden {
       opacity: 0;
     }
 
     .s2-gap {
-      height: 18px;
+      height: 22px;
     }
 
     .s2-gap-sm {
-      height: 6px;
+      height: 8px;
     }
 
     /* Authentic flat ANSI terminal palette (high contrast > 5.5:1 on #0b0e14) */
@@ -85,10 +73,8 @@
     .c-key { color: #a1b0c4; }
     .c-val { color: #e6edf3; }
     .c-cyan { color: #7dd3fc; }
+    .c-amber { color: #fbbf24; }
     .c-ok { color: #4ade80; font-weight: 700; }
-    .c-warn { color: #facc15; font-weight: 700; }
-    .c-action { color: #fb923c; font-weight: 700; }
-    .c-summary-warn { color: #f1f5f9; font-weight: 600; }
     .c-summary-ok { color: #4ade80; font-weight: 700; }
 
     .s2-cursor {
@@ -136,14 +122,10 @@
         <div class="s2-gap-sm"></div>
 
         <div id="s2-out-hw" class="s2-line s2-hidden"><span class="c-key">Hardware : </span><span class="c-val">Steam Deck OLED (Galileo, 1280x800@90Hz)</span></div>
-        <div id="s2-out-ok1" class="s2-line s2-hidden"><span class="c-ok col-tag">[OK]</span><span class="c-key col-key">Kernel</span><span class="c-val">6.11.11-valve26  </span><span class="c-muted">|</span><span class="c-cyan"> /dev/ntsync</span><span class="c-val">  </span><span class="c-muted">|</span><span class="c-cyan"> scx_lavd</span></div>
-        <div id="s2-out-ok2" class="s2-line s2-hidden"><span class="c-ok col-tag">[OK]</span><span class="c-key col-key">HelixSR</span><span class="c-val">7/7 titles configured (</span><span class="c-cyan">HLX FSR 4 Lite</span><span class="c-val">)</span></div>
-        <div id="s2-out-warn" class="s2-line s2-hidden"><span class="c-warn col-tag">[WARN]</span><span class="c-key col-key">Sysctl</span><span class="c-warn">vm.swappiness=60</span><span class="c-muted">  (recommended: 10)</span></div>
-        <div id="s2-out-act" class="s2-line s2-hidden"><span class="c-action col-tag">[ACTION]</span><span class="c-key col-key">Updates</span><span class="c-val">MAKO </span><span class="c-action">5.5.0 -&gt; 5.8.0</span><span class="c-muted"> | </span><span class="c-val">GE-Proton</span><span class="c-action">10-26 -&gt; 11-19</span></div>
-
-        <div class="s2-gap-sm"></div>
-
-        <div id="s2-out-sum1" class="s2-line s2-hidden"><span class="c-summary-warn">Summary: </span><span class="c-ok">7 OK</span><span class="c-muted"> | </span><span class="c-warn">1 WARN</span><span class="c-muted"> | </span><span class="c-action">1 ACTION</span><span class="c-muted">  (0.39s)</span></div>
+        <div id="s2-set-1" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">decky</span><span class="c-val">Decky Loader active</span><span class="c-muted">  (plugin_loader.service)</span></div>
+        <div id="s2-set-2" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">mako</span><span class="c-val">MAKO </span><span class="c-amber">v5.8.0</span><span class="c-val"> 3-layer synced</span><span class="c-muted">  (native + Flatpak VulkanLayer)</span></div>
+        <div id="s2-set-3" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">helixsr</span><span class="c-val">HelixSR Manager + </span><span class="c-cyan">HLX FSR 4 Lite</span><span class="c-val"> configured</span></div>
+        <div id="s2-set-4" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">proton</span><span class="c-cyan">GE-Proton11-19</span><span class="c-val"> + </span><span class="c-cyan">NTSYNC</span><span class="c-val"> + vm.swappiness=10 + scx_lavd</span></div>
 
         <div class="s2-gap"></div>
 
@@ -151,18 +133,18 @@
 
         <div class="s2-gap-sm"></div>
 
-        <div id="s2-app-1" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-app-key">sysctl</span><span class="c-val">vm.swappiness=10 applied</span><span class="c-muted">  (/etc/sysctl.d)</span></div>
-        <div id="s2-app-2" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-app-key">mako</span><span class="c-val">MAKO 5.5.0 -&gt; 5.8.0 synced</span><span class="c-muted">  (Pandora · shaders ready)</span></div>
-        <div id="s2-app-3" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-app-key">proton</span><span class="c-val">GE-Proton11-19 installed</span><span class="c-muted">  (compatibilitytools.d)</span></div>
+        <div id="s2-opt-1" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">profiles</span><span class="c-val">15 W handheld MAKO profiles</span><span class="c-muted">  (balanced@0.8 · anti_lag=on)</span></div>
+        <div id="s2-opt-2" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">games</span><span class="c-val">RDR2, Sekiro, Witcher 3, GoW, Ghost of Tsushima tuned</span></div>
+        <div id="s2-opt-3" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-key">backup</span><span class="c-val">Rollback snapshot saved</span><span class="c-muted">  (~/.local/share/steamos-tune)</span></div>
 
         <div class="s2-gap-sm"></div>
 
-        <div id="s2-out-sum2" class="s2-line s2-hidden"><span class="c-summary-ok">Summary: 9 OK | 0 WARN | 0 ACTION</span><span class="c-muted">  (verified · 0.41s)</span></div>
+        <div id="s2-out-sum" class="s2-line s2-hidden"><span class="c-summary-ok">Summary: 9 OK | 0 WARN | 0 ACTION</span><span class="c-muted">  (verified · 0.48s)</span></div>
       </div>
 
       <div id="s2-statusline" data-layout-ignore="true">
         <div id="s2-status-left">
-          <span class="s2-status-session">[steamos-doctor]</span>
+          <span class="s2-status-session">[steamos-tune]</span>
           <span class="s2-status-active">0:ssh*</span>
           <span>deck@steamdeck.local</span>
         </div>
@@ -181,8 +163,8 @@
         : {};
     const targetHost = vars.targetHost || "deck@steamdeck.local";
 
-    const cmd1 = "./steamos-doctor " + targetHost + " --check-updates";
-    const cmd2 = "./steamos-doctor " + targetHost + " --apply-updates";
+    const cmd1 = "./steamos-tune setup " + targetHost;
+    const cmd2 = "./steamos-tune optimize " + targetHost;
 
     const cmd1El = document.getElementById("s2-cmd1-typed");
     const cmd2El = document.getElementById("s2-cmd2-typed");
@@ -196,13 +178,13 @@
     tl.fromTo("#s2-cmd1-row", { opacity: 0 }, { opacity: 1, duration: 0.12, ease: "none" }, 0.02);
     tl.fromTo("#s2-statusline", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0.04);
 
-    // Act 2A: Type `--check-updates` (0.08s -> 0.90s)
+    // Act 2A: Type `./steamos-tune setup deck@steamdeck.local` (0.08s -> 0.88s)
     tl.fromTo(
       proxy1,
       { chars: 0 },
       {
         chars: cmd1.length,
-        duration: 0.82,
+        duration: 0.8,
         ease: "none",
         onUpdate: function () {
           const n = Math.max(0, Math.min(cmd1.length, Math.round(proxy1.chars)));
@@ -212,38 +194,37 @@
       0.08
     );
 
-    tl.to("#s2-cursor1", { opacity: 0, duration: 0.04, ease: "none" }, 0.96);
-    tl.to("#s2-out-hw", { opacity: 1, duration: 0.05, ease: "none" }, 1.04);
-    tl.to("#s2-out-ok1", { opacity: 1, duration: 0.05, ease: "none" }, 1.18);
-    tl.to("#s2-out-ok2", { opacity: 1, duration: 0.05, ease: "none" }, 1.32);
-    tl.to("#s2-out-warn", { opacity: 1, duration: 0.05, ease: "none" }, 1.46);
-    tl.to("#s2-out-act", { opacity: 1, duration: 0.05, ease: "none" }, 1.6);
-    tl.to("#s2-out-sum1", { opacity: 1, duration: 0.06, ease: "none" }, 1.78);
+    tl.to("#s2-cursor1", { opacity: 0, duration: 0.04, ease: "none" }, 0.94);
+    tl.to("#s2-out-hw", { opacity: 1, duration: 0.05, ease: "none" }, 1.02);
+    tl.to("#s2-set-1", { opacity: 1, duration: 0.05, ease: "none" }, 1.18);
+    tl.to("#s2-set-2", { opacity: 1, duration: 0.05, ease: "none" }, 1.36);
+    tl.to("#s2-set-3", { opacity: 1, duration: 0.05, ease: "none" }, 1.54);
+    tl.to("#s2-set-4", { opacity: 1, duration: 0.05, ease: "none" }, 1.72);
 
-    // Act 2B: Type `--apply-updates` (2.30s -> 3.12s)
-    tl.to("#s2-cmd2-row", { opacity: 1, duration: 0.05, ease: "none" }, 2.24);
+    // Act 2B: Type `./steamos-tune optimize deck@steamdeck.local` (2.26s -> 3.06s)
+    tl.to("#s2-cmd2-row", { opacity: 1, duration: 0.05, ease: "none" }, 2.2);
     tl.fromTo(
       proxy2,
       { chars: 0 },
       {
         chars: cmd2.length,
-        duration: 0.82,
+        duration: 0.8,
         ease: "none",
         onUpdate: function () {
           const n = Math.max(0, Math.min(cmd2.length, Math.round(proxy2.chars)));
           cmd2El.textContent = cmd2.slice(0, n);
         },
       },
-      2.3
+      2.26
     );
 
-    tl.to("#s2-cursor2", { opacity: 0, duration: 0.04, ease: "none" }, 3.18);
-    tl.to("#s2-app-1", { opacity: 1, duration: 0.05, ease: "none" }, 3.3);
-    tl.to("#s2-app-2", { opacity: 1, duration: 0.05, ease: "none" }, 3.52);
-    tl.to("#s2-app-3", { opacity: 1, duration: 0.05, ease: "none" }, 3.74);
-    tl.to("#s2-out-sum2", { opacity: 1, duration: 0.06, ease: "none" }, 3.98);
+    tl.to("#s2-cursor2", { opacity: 0, duration: 0.04, ease: "none" }, 3.12);
+    tl.to("#s2-opt-1", { opacity: 1, duration: 0.05, ease: "none" }, 3.24);
+    tl.to("#s2-opt-2", { opacity: 1, duration: 0.05, ease: "none" }, 3.46);
+    tl.to("#s2-opt-3", { opacity: 1, duration: 0.05, ease: "none" }, 3.68);
+    tl.to("#s2-out-sum", { opacity: 1, duration: 0.06, ease: "none" }, 3.92);
 
-    // Generous 2.2s hold on final 9 OK summary before clean fade to #0b0e14
+    // Generous 2.3s hold on final 9 OK summary before clean fade to #0b0e14
     tl.to("#s2-terminal-canvas", { opacity: 0, duration: 0.26, ease: "power2.in" }, 6.22);
     tl.to("#s2-statusline", { opacity: 0, duration: 0.22, ease: "power2.in" }, 6.22);
 
