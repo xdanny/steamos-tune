@@ -9,10 +9,10 @@ Design principles:
   - Back up every modified file under `~/.local/share/steamos-doctor/backups/<date>/`.
   - Run user-space updates (GE-Proton, MAKO Renderer + Flatpak layer + shaders,
     HelixSR OptiScaler.ini drift repair, user Flatpaks) without sudo.
-  - Stage any root-owned updates (MAKO Decky plugin, HelixSR Manager plugin,
-    `/etc/sysctl.d/99-gaming.conf`, system Flatpaks, `plugin_loader.service`
-    restart) into `~/.local/share/steamos-doctor/update_root.sh` and execute it
-    via interactive `ssh -t` so the sudo password never leaves the user's TTY.
+  - Only stage and execute `~/.local/share/steamos-doctor/update_root.sh` via
+    interactive `ssh -t` when root-owned changes are actually needed (MAKO Decky
+    plugin, HelixSR Manager plugin, `/etc/sysctl.d/99-gaming.conf`, or dead
+    `plugin_loader.service` recovery), avoiding unnecessary sudo prompts.
 """
 
 from __future__ import annotations
@@ -31,15 +31,107 @@ from .hardware import HardwareProfile
 
 
 def _norm_ver(v: str | None) -> tuple[int, ...]:
+    """Normalize semver/version strings so 3.1.2 > 3.1.2-pre1, 5.8 == 5.8.0, and 10-26 > 10-9."""
     if not v:
         return ()
-    core = re.split(r"[-+](?:pre|rc|alpha|beta|dev)", v.strip(), maxsplit=1, flags=re.I)[0]
-    return tuple(int(x) for x in re.findall(r"\d+", core)[:4])
+    parts = re.split(r"[-+._](?:pre|rc|alpha|beta|dev)(?=\d|\b|[-._])", v.strip(), maxsplit=1, flags=re.I)
+    nums = [int(x) for x in re.findall(r"\d+", parts[0])[:4]]
+    if not nums:
+        return ()
+    while len(nums) < 4:
+        nums.append(0)
+    if len(parts) > 1:
+        pre_nums = re.findall(r"\d+", parts[1])
+        pre_n = int(pre_nums[0]) if pre_nums else 0
+        return (*nums, 0, pre_n)
+    return (*nums, 1, 0)
 
 
 def _extract_ge_token(text: str) -> str | None:
-    m = re.search(r"(GE-Proton\d+-\d+)", text)
+    m = re.search(r"(GE-Proton\d+-\d+)", text or "")
     return m.group(1) if m else None
+
+
+def _bash_path_expr(path: str) -> str:
+    """
+    Build a bash-safe path expression that expands leading `~/` to `"$HOME/"`
+    while single-quoting the literal remainder so spaces and metacharacters never break.
+    """
+    if path == "~":
+        return '"$HOME"'
+    if path.startswith("~/"):
+        return '"$HOME/"' + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+def repair_optiscaler_ini_bytes(raw: bytes) -> bytes:
+    """
+    Repair an OptiScaler.ini payload in-memory for HLX FSR 4 Lite:
+      - Preserves original CRLF or LF line endings cleanly (never mixes `\\r`).
+      - Sets `Dx12Upscaler=ffx` and `Dx11Upscaler=ffx_12` (supports both DX12 & DX11 games).
+      - Sets `UpscalerIndex=0` strictly inside the `[FSR]` section.
+    """
+    eol = "\r\n" if b"\r\n" in raw else "\n"
+    text = raw.decode("utf-8", errors="surrogateescape")
+    had_trailing_nl = text.endswith("\n")
+    lines = [ln.rstrip("\r") for ln in text.split("\n")]
+    if had_trailing_nl and lines and lines[-1] == "":
+        lines.pop()
+
+    sec = ""
+    saw_dx12 = False
+    saw_dx11 = False
+    saw_fsr_idx = False
+    out: list[str] = []
+
+    for ln in lines:
+        m_sec = re.match(r"^\s*\[([^\]]+)\]\s*$", ln)
+        if m_sec:
+            sec = m_sec.group(1).strip().lower()
+            out.append(ln)
+            continue
+        if re.match(r"^\s*Dx12Upscaler\s*=", ln, re.I):
+            out.append("Dx12Upscaler=ffx")
+            saw_dx12 = True
+            continue
+        if re.match(r"^\s*Dx11Upscaler\s*=", ln, re.I):
+            out.append("Dx11Upscaler=ffx_12")
+            saw_dx11 = True
+            continue
+        if sec == "fsr" and re.match(r"^\s*UpscalerIndex\s*=", ln, re.I):
+            out.append("UpscalerIndex=0")
+            saw_fsr_idx = True
+            continue
+        out.append(ln)
+
+    if not saw_dx12 or not saw_dx11:
+        missing = []
+        if not saw_dx12:
+            missing.append("Dx12Upscaler=ffx")
+        if not saw_dx11:
+            missing.append("Dx11Upscaler=ffx_12")
+        up_hdr = next((i for i, l in enumerate(out) if re.match(r"^\s*\[upscalers\]\s*$", l, re.I)), None)
+        if up_hdr is not None:
+            out[up_hdr + 1 : up_hdr + 1] = missing
+        else:
+            prefix = ["[Upscalers]", *missing]
+            if out and out[0].strip():
+                prefix.append("")
+            out = prefix + out
+
+    if not saw_fsr_idx:
+        fsr_hdr = next((i for i, l in enumerate(out) if re.match(r"^\s*\[fsr\]\s*$", l, re.I)), None)
+        if fsr_hdr is not None:
+            out.insert(fsr_hdr + 1, "UpscalerIndex=0")
+        else:
+            if out and out[-1].strip():
+                out.append("")
+            out.extend(["[FSR]", "UpscalerIndex=0"])
+
+    rendered = eol.join(out)
+    if had_trailing_nl or not raw:
+        rendered += eol
+    return rendered.encode("utf-8", errors="surrogateescape")
 
 
 def _github_latest_release(repo: str, token: str | None = None, timeout: float = 10.0) -> dict[str, Any]:
@@ -95,8 +187,8 @@ def build_update_plan(
         "optiscaler_fix_paths": [],
         "restore_sysctl": False,
         "restart_decky": False,
-        "update_system_flatpaks": True,
-        "update_user_flatpaks": True,
+        "update_system_flatpaks": False,
+        "update_user_flatpaks": False,
         "prepare_mako_shaders": False,
         "refresh_mako_flatpak": False,
     }
@@ -111,7 +203,7 @@ def build_update_plan(
         if latest_m and (
             _norm_ver(latest_m) > _norm_ver(cur_p)
             or _norm_ver(latest_m) > _norm_ver(cur_r)
-            or (cur_p and cur_p != cur_r)
+            or (cur_p and (not cur_r or _norm_ver(cur_p) != _norm_ver(cur_r)))
         ):
             plan["mako_target"] = latest_m
             plan["user_steps"].append(f"Install MAKO Renderer v{latest_m} + refresh Flatpak VulkanLayer + pre-compile shaders")
@@ -148,14 +240,18 @@ def build_update_plan(
             plan["ge_proton_target"] = up_ge["tag"]
             plan["user_steps"].append(f"Download & verify {up_ge['tag']} (Steam compatibilitytools.d + Heroic sandbox copy)")
 
-    # 4. HelixSR OptiScaler.ini drift repair
+    # 4. HelixSR OptiScaler.ini drift repair (DX12 ffx + DX11 ffx_12 + [FSR] UpscalerIndex=0)
     if cur_hm:
         for o in data.get("games", {}).get("optiscaler", []):
-            if (o.get("dx12") or "").lower() != "ffx" or (o.get("fsr_index") or "") != "0":
+            dx12_bad = (o.get("dx12") or "").lower() != "ffx"
+            dx11_val = (o.get("dx11") or "").lower()
+            dx11_bad = dx11_val not in ("", "auto", "ffx_12", "ffx")
+            idx_bad = (o.get("fsr_index") or "") != "0"
+            if dx12_bad or dx11_bad or idx_bad:
                 plan["optiscaler_fix_paths"].append(o["path"])
         if plan["optiscaler_fix_paths"]:
             plan["user_steps"].append(
-                f"Re-apply HLX FSR 4 Lite (`Dx12Upscaler=ffx`, `UpscalerIndex=0`) to {len(plan['optiscaler_fix_paths'])} OptiScaler.ini file(s)"
+                f"Re-apply HLX FSR 4 Lite (`Dx12Upscaler=ffx`, `Dx11Upscaler=ffx_12`, `UpscalerIndex=0`) to {len(plan['optiscaler_fix_paths'])} OptiScaler.ini file(s)"
             )
 
     # 5. Kernel VM sysctl (wiped by SteamOS A/B updates)
@@ -173,14 +269,22 @@ def build_update_plan(
         plan["restart_decky"] = True
         plan["root_steps"].append("Restart inactive `plugin_loader.service`")
 
-    # 7. Flatpaks (always safe/fast to check)
-    plan["user_steps"].append("Update user Flatpaks & prune unused user runtimes")
-    plan["root_steps"].append("Update system Flatpaks & prune unused system runtimes")
+    # 7. Flatpaks: user-space Flatpak refresh when Flatpak stack is present or user work is queued;
+    # system Flatpaks ONLY piggyback when a root pass is already needed (never trigger sudo solely for flatpak).
+    fp = data.get("flatpak", {})
+    has_flatpaks = bool(fp.get("heroic_version") or fp.get("mesa_gl_versions") or mako.get("flatpak_branches"))
+    if has_flatpaks or plan["user_steps"]:
+        plan["update_user_flatpaks"] = True
+        plan["user_steps"].append("Update user Flatpaks & prune unused user runtimes")
+    if plan["root_steps"]:
+        plan["update_system_flatpaks"] = True
+        plan["root_steps"].append("Update system Flatpaks & prune unused system runtimes")
+
     return plan
 
 
 def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None) -> str:
-    """Build a self-contained, backup-first bash script for user-space updates + root staging."""
+    """Build a self-contained, backup-first bash script for user-space updates + optional root staging."""
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
@@ -192,25 +296,48 @@ def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None)
         'echo "=== steamos-doctor: user-space update pass ==="',
     ]
 
-    # 1. GE-Proton
+    # 1. GE-Proton (dynamic asset fallback + dynamic tarball root directory resolution)
     ge_tag = plan.get("ge_proton_target")
     if ge_tag:
-        tar_url = f"https://github.com/GloriousEggroll/proton-ge-custom/releases/download/{ge_tag}/{ge_tag}-x86_64.tar.gz"
-        sha_url = f"https://github.com/GloriousEggroll/proton-ge-custom/releases/download/{ge_tag}/{ge_tag}-x86_64.sha512sum"
+        ge_base_url = f"https://github.com/GloriousEggroll/proton-ge-custom/releases/download/{ge_tag}"
         lines += [
             f'echo "--- Updating GE-Proton to {ge_tag} ---"',
-            f'curl -fL --retry 3 -o "$STAGE/downloads/{ge_tag}-x86_64.tar.gz" {shlex.quote(tar_url)}',
-            f'curl -fL --retry 3 -o "$STAGE/downloads/{ge_tag}-x86_64.sha512sum" {shlex.quote(sha_url)}',
-            f'(cd "$STAGE/downloads" && sha512sum -c "{ge_tag}-x86_64.sha512sum")',
-            'mkdir -p "$HOME/.local/share/Steam/compatibilitytools.d"',
-            f'tar -xzf "$STAGE/downloads/{ge_tag}-x86_64.tar.gz" -C "$HOME/.local/share/Steam/compatibilitytools.d/"',
-            f'rm -f "$STAGE/downloads/{ge_tag}-x86_64.tar.gz" "$STAGE/downloads/{ge_tag}-x86_64.sha512sum"',
+            f'GE_BASE_URL={shlex.quote(ge_base_url)}',
+            f'GE_ASSET={shlex.quote(ge_tag + "-x86_64")}',
+            'if ! curl -fsSL --retry 3 -o "$STAGE/downloads/$GE_ASSET.tar.gz" "$GE_BASE_URL/$GE_ASSET.tar.gz"; then',
+            f'  GE_ASSET={shlex.quote(ge_tag)}',
+            '  curl -fL --retry 3 -o "$STAGE/downloads/$GE_ASSET.tar.gz" "$GE_BASE_URL/$GE_ASSET.tar.gz"',
+            'fi',
+            'curl -fL --retry 3 -o "$STAGE/downloads/$GE_ASSET.sha512sum" "$GE_BASE_URL/$GE_ASSET.sha512sum"',
+            '(cd "$STAGE/downloads" && sha512sum -c "$GE_ASSET.sha512sum")',
+            'rm -rf "$STAGE/ge_extract" && mkdir -p "$STAGE/ge_extract"',
+            'tar -xzf "$STAGE/downloads/$GE_ASSET.tar.gz" -C "$STAGE/ge_extract"',
+            'GE_EXTRACTED_DIR=""',
+            'for cand in "$STAGE/ge_extract"/*/; do',
+            '  if [ -d "${cand%/}" ]; then',
+            '    GE_EXTRACTED_DIR="${cand%/}"',
+            '    break',
+            '  fi',
+            'done',
+            'if [ -z "$GE_EXTRACTED_DIR" ]; then',
+            '  echo "Error: GE-Proton archive did not extract a root directory." >&2',
+            '  exit 1',
+            'fi',
+            'GE_DIR_NAME="$(basename "$GE_EXTRACTED_DIR")"',
+            'STEAM_COMPAT="$HOME/.local/share/Steam/compatibilitytools.d"',
+            'if [ ! -d "$HOME/.local/share/Steam" ] && [ -d "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam" ]; then',
+            '  STEAM_COMPAT="$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"',
+            'fi',
+            'mkdir -p "$STEAM_COMPAT"',
+            'rm -rf "$STEAM_COMPAT/$GE_DIR_NAME"',
+            'mv "$GE_EXTRACTED_DIR" "$STEAM_COMPAT/$GE_DIR_NAME"',
+            'rm -rf "$STAGE/ge_extract" "$STAGE/downloads/$GE_ASSET.tar.gz" "$STAGE/downloads/$GE_ASSET.sha512sum"',
             'HPROTON="$HOME/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton"',
             'if [ -d "$HOME/.var/app/com.heroicgameslauncher.hgl/config/heroic" ]; then',
             '  mkdir -p "$HPROTON"',
             '  rm -rf "$HPROTON/GE-Proton-latest"',
-            f'  cp -aL "$HOME/.local/share/Steam/compatibilitytools.d/{ge_tag}-x86_64" "$HPROTON/GE-Proton-latest"',
-            '  echo "Copied GE-Proton into Heroic sandbox: $(cat "$HPROTON/GE-Proton-latest/version")"',
+            '  cp -aL "$STEAM_COMPAT/$GE_DIR_NAME" "$HPROTON/GE-Proton-latest"',
+            '  echo "Copied GE-Proton ($GE_DIR_NAME) into Heroic sandbox: $(cat "$HPROTON/GE-Proton-latest/version")"',
             'fi',
         ]
 
@@ -222,8 +349,16 @@ def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None)
             f'echo "--- Staging MAKO v{mako_ver} & installing Renderer + Flatpak layer ---"',
             '[ -d "$HOME/.config/mako-render" ] && cp -a "$HOME/.config/mako-render" "$BAK/mako-render-config" || true',
             f'curl -fL --retry 3 -o "$STAGE/downloads/MAKO-Decky-v{mako_ver}.zip" {shlex.quote(mako_url)}',
-            'rm -rf "$STAGE/Mako"',
-            f'unzip -q "$STAGE/downloads/MAKO-Decky-v{mako_ver}.zip" -d "$STAGE/"',
+            'rm -rf "$STAGE/Mako" "$STAGE/mako_tmp" && mkdir -p "$STAGE/mako_tmp"',
+            f'unzip -q "$STAGE/downloads/MAKO-Decky-v{mako_ver}.zip" -d "$STAGE/mako_tmp/"',
+            'if [ -f "$STAGE/mako_tmp/plugin.json" ]; then',
+            '  mv "$STAGE/mako_tmp" "$STAGE/Mako"',
+            'else',
+            '  for cand in "$STAGE/mako_tmp"/*/; do',
+            '    if [ -f "${cand}plugin.json" ]; then mv "${cand%/}" "$STAGE/Mako"; break; fi',
+            '  done',
+            '  rm -rf "$STAGE/mako_tmp"',
+            'fi',
             'python3 - <<\'PY\'',
             'import sys, types, logging, json, os',
             'logging.basicConfig(level=logging.INFO)',
@@ -272,93 +407,164 @@ def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None)
         lines += [
             f'echo "--- Staging HelixSR Manager v{hm_ver} ---"',
             f'curl -fL --retry 3 -o "$STAGE/downloads/HelixSR-Manager-v{hm_ver}.zip" {shlex.quote(hm_url)}',
-            'rm -rf "$STAGE/helix_tmp" && mkdir -p "$STAGE/helix_tmp"',
+            'rm -rf "$STAGE/HelixSR-Manager" "$STAGE/helix_tmp" && mkdir -p "$STAGE/helix_tmp"',
             f'unzip -q "$STAGE/downloads/HelixSR-Manager-v{hm_ver}.zip" -d "$STAGE/helix_tmp/"',
-        ]
-
-    # 4. Re-apply HLX FSR 4 Lite to drifted OptiScaler.ini files
-    for rel_p in plan.get("optiscaler_fix_paths") or []:
-        lines += [
-            f'INI={shlex.quote(rel_p).replace("~/", "$HOME/")}',
-            'if [ -f "$INI" ]; then',
-            '  cp -a "$INI" "$BAK/$(echo "$INI" | tr "/ " "__").bak"',
-            '  sed -i -E \'s/^Dx12Upscaler=.*/Dx12Upscaler=ffx\\r/\' "$INI"',
-            '  awk \'BEGIN{s=0} /^\\[/{s=($0 ~ /^\\[FSR\\]/)} { if(s && $0 ~ /^UpscalerIndex=/){ print "UpscalerIndex=0\\r"; next } print }\' "$INI" > "$INI.tmp" && mv "$INI.tmp" "$INI"',
-            '  echo "Repaired HLX FSR 4 Lite in $INI"',
+            'if [ -f "$STAGE/helix_tmp/plugin.json" ]; then',
+            '  mv "$STAGE/helix_tmp" "$STAGE/HelixSR-Manager"',
+            'else',
+            '  for cand in "$STAGE/helix_tmp"/*/; do',
+            '    if [ -f "${cand}plugin.json" ]; then mv "${cand%/}" "$STAGE/HelixSR-Manager"; break; fi',
+            '  done',
+            '  rm -rf "$STAGE/helix_tmp"',
             'fi',
         ]
 
+    # 4. Re-apply HLX FSR 4 Lite to drifted OptiScaler.ini files (safe quoting + CRLF/LF + DX12 & DX11)
+    fix_paths = plan.get("optiscaler_fix_paths") or []
+    if fix_paths:
+        path_words = " ".join(_bash_path_expr(p) for p in fix_paths)
+        lines += [
+            f"for INI in {path_words}; do",
+            '  if [ -f "$INI" ]; then',
+            '    python3 - "$INI" "$BAK" <<\'PY\'',
+            'import os, re, shutil, sys',
+            'ini_path, bak_dir = sys.argv[1], sys.argv[2]',
+            'safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.abspath(ini_path)).strip("_") + ".bak"',
+            'shutil.copy2(ini_path, os.path.join(bak_dir, safe_name))',
+            'with open(ini_path, "rb") as f:',
+            '    raw = f.read()',
+            'eol = "\\r\\n" if b"\\r\\n" in raw else "\\n"',
+            'text = raw.decode("utf-8", errors="surrogateescape")',
+            'had_nl = text.endswith("\\n")',
+            'lines = [ln.rstrip("\\r") for ln in text.split("\\n")]',
+            'if had_nl and lines and lines[-1] == "":',
+            '    lines.pop()',
+            'sec = ""',
+            'saw_dx12 = saw_dx11 = saw_idx = False',
+            'out = []',
+            'for ln in lines:',
+            '    m = re.match(r"^\\s*\\[([^\\]]+)\\]\\s*$", ln)',
+            '    if m:',
+            '        sec = m.group(1).strip().lower()',
+            '        out.append(ln)',
+            '    elif re.match(r"^\\s*Dx12Upscaler\\s*=", ln, re.I):',
+            '        out.append("Dx12Upscaler=ffx"); saw_dx12 = True',
+            '    elif re.match(r"^\\s*Dx11Upscaler\\s*=", ln, re.I):',
+            '        out.append("Dx11Upscaler=ffx_12"); saw_dx11 = True',
+            '    elif sec == "fsr" and re.match(r"^\\s*UpscalerIndex\\s*=", ln, re.I):',
+            '        out.append("UpscalerIndex=0"); saw_idx = True',
+            '    else:',
+            '        out.append(ln)',
+            'if not saw_dx12 or not saw_dx11:',
+            '    miss = ([] if saw_dx12 else ["Dx12Upscaler=ffx"]) + ([] if saw_dx11 else ["Dx11Upscaler=ffx_12"])',
+            '    uh = next((i for i, l in enumerate(out) if re.match(r"^\\s*\\[upscalers\\]\\s*$", l, re.I)), None)',
+            '    if uh is not None:',
+            '        out[uh + 1:uh + 1] = miss',
+            '    else:',
+            '        out = ["[Upscalers]", *miss, *([""] if out and out[0].strip() else []), *out]',
+            'if not saw_idx:',
+            '    fh = next((i for i, l in enumerate(out) if re.match(r"^\\s*\\[fsr\\]\\s*$", l, re.I)), None)',
+            '    if fh is not None:',
+            '        out.insert(fh + 1, "UpscalerIndex=0")',
+            '    else:',
+            '        if out and out[-1].strip(): out.append("")',
+            '        out.extend(["[FSR]", "UpscalerIndex=0"])',
+            'res = eol.join(out) + (eol if (had_nl or not raw) else "")',
+            'tmp_path = ini_path + ".steamos_doctor.tmp"',
+            'with open(tmp_path, "wb") as f:',
+            '    f.write(res.encode("utf-8", errors="surrogateescape"))',
+            'shutil.copymode(ini_path, tmp_path)',
+            'os.replace(tmp_path, ini_path)',
+            'print(f"Repaired HLX FSR 4 Lite in {ini_path}")',
+            'PY',
+            '  fi',
+            'done',
+        ]
+
     # 5. User Flatpaks
-    lines += [
-        'echo "--- Updating user Flatpaks ---"',
-        'flatpak update --user --assumeyes || true',
-        'flatpak uninstall --user --unused --assumeyes || true',
-    ]
+    if plan.get("update_user_flatpaks"):
+        lines += [
+            'if command -v flatpak >/dev/null 2>&1; then',
+            '  echo "--- Updating user Flatpaks ---"',
+            '  flatpak update --user --assumeyes || true',
+            '  flatpak uninstall --user --unused --assumeyes || true',
+            'fi',
+        ]
 
-    # 6. Write auditable root script if root work exists
-    root_lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
-        'U="$(whoami)"',
-        'WORK="$HOME/.local/share/steamos-doctor"',
-        'BAK="$WORK/backups/root_$(date +%Y%m%d_%H%M%S)"',
-        'STAGE="$WORK/stage"',
-        'mkdir -p "$BAK"',
-        'echo "=== steamos-doctor: root update pass ==="',
-    ]
-    if mako_ver:
-        root_lines += [
-            f'echo "--- Updating MAKO Decky plugin to v{mako_ver} ---"',
-            '[ -d "$HOME/homebrew/plugins/Mako" ] && sudo cp -a "$HOME/homebrew/plugins/Mako" "$BAK/Mako-prev" || true',
-            'sudo rm -rf "$HOME/homebrew/plugins/Mako"',
-            'sudo cp -a "$STAGE/Mako" "$HOME/homebrew/plugins/Mako"',
-            'sudo chown -R "$U:$U" "$HOME/homebrew/plugins/Mako"',
-            'sudo chown root:root "$HOME/homebrew/plugins/Mako" "$HOME/homebrew/plugins/Mako/plugin.json"',
+    # 6. Write auditable root script ONLY if root work is actually required
+    if plan.get("root_steps"):
+        root_lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            'U="$(whoami)"',
+            'WORK="$HOME/.local/share/steamos-doctor"',
+            'BAK="$WORK/backups/root_$(date +%Y%m%d_%H%M%S)"',
+            'STAGE="$WORK/stage"',
+            'mkdir -p "$BAK"',
+            'echo "=== steamos-doctor: root update pass ==="',
         ]
-    if hm_ver:
+        if mako_ver:
+            root_lines += [
+                f'echo "--- Updating MAKO Decky plugin to v{mako_ver} ---"',
+                '[ -d "$HOME/homebrew/plugins/Mako" ] && sudo cp -a "$HOME/homebrew/plugins/Mako" "$BAK/Mako-prev" || true',
+                'sudo rm -rf "$HOME/homebrew/plugins/Mako"',
+                'sudo cp -a "$STAGE/Mako" "$HOME/homebrew/plugins/Mako"',
+                'sudo chown -R "$U:$U" "$HOME/homebrew/plugins/Mako"',
+                'sudo chown root:root "$HOME/homebrew/plugins/Mako" "$HOME/homebrew/plugins/Mako/plugin.json"',
+            ]
+        if hm_ver:
+            root_lines += [
+                f'echo "--- Updating HelixSR Manager plugin to v{hm_ver} ---"',
+                '[ -d "$HOME/homebrew/plugins/HelixSR-Manager" ] && sudo cp -a "$HOME/homebrew/plugins/HelixSR-Manager" "$BAK/HelixSR-Manager-prev" || true',
+                'sudo rm -rf "$HOME/homebrew/plugins/HelixSR-Manager"',
+                'sudo cp -a "$STAGE/HelixSR-Manager" "$HOME/homebrew/plugins/HelixSR-Manager"',
+                'sudo chown -R "$U:$U" "$HOME/homebrew/plugins/HelixSR-Manager"',
+                'sudo chown root:root "$HOME/homebrew/plugins/HelixSR-Manager" "$HOME/homebrew/plugins/HelixSR-Manager/plugin.json"',
+            ]
+        if plan.get("restore_sysctl"):
+            root_lines += [
+                'echo "--- Restoring /etc/sysctl.d/99-gaming.conf ---"',
+                "sudo tee /etc/sysctl.d/99-gaming.conf >/dev/null <<'EOF'",
+                "# Gaming VM tuning applied by steamos-doctor",
+                "vm.swappiness=10",
+                "vm.compaction_proactiveness=0",
+                "vm.page_lock_unfairness=1",
+                "EOF",
+                "sudo sysctl --system | grep -E 'swappiness|compaction_proactiveness|page_lock_unfairness' || true",
+            ]
+        if plan.get("update_system_flatpaks"):
+            root_lines += [
+                'if command -v flatpak >/dev/null 2>&1; then',
+                '  echo "--- Updating system Flatpaks ---"',
+                '  sudo flatpak update --system --assumeyes || true',
+                '  sudo flatpak uninstall --system --unused --assumeyes || true',
+                'fi',
+            ]
+        if plan.get("restart_decky"):
+            root_lines += [
+                'echo "--- Restarting Decky Loader (plugin_loader.service) ---"',
+                'sudo systemctl restart plugin_loader.service',
+                'sleep 2',
+                'systemctl is-active plugin_loader.service',
+            ]
         root_lines += [
-            f'echo "--- Updating HelixSR Manager plugin to v{hm_ver} ---"',
-            '[ -d "$HOME/homebrew/plugins/HelixSR-Manager" ] && sudo cp -a "$HOME/homebrew/plugins/HelixSR-Manager" "$BAK/HelixSR-Manager-prev" || true',
-            'sudo rm -rf "$HOME/homebrew/plugins/HelixSR-Manager"',
-            'sudo cp -a "$STAGE/helix_tmp/HelixSR-Manager" "$HOME/homebrew/plugins/HelixSR-Manager"',
-            'sudo chown -R "$U:$U" "$HOME/homebrew/plugins/HelixSR-Manager"',
-            'sudo chown root:root "$HOME/homebrew/plugins/HelixSR-Manager" "$HOME/homebrew/plugins/HelixSR-Manager/plugin.json"',
+            'rm -rf "$STAGE/downloads" "$STAGE/Mako" "$STAGE/HelixSR-Manager" "$STAGE/helix_tmp" "$STAGE/mako_tmp"',
+            'echo "STEAMOS_DOCTOR_ROOT_UPDATES_OK"',
         ]
-    if plan.get("restore_sysctl"):
-        root_lines += [
-            'echo "--- Restoring /etc/sysctl.d/99-gaming.conf ---"',
-            "sudo tee /etc/sysctl.d/99-gaming.conf >/dev/null <<'EOF'",
-            "# Gaming VM tuning applied by steamos-doctor",
-            "vm.swappiness=10",
-            "vm.compaction_proactiveness=0",
-            "vm.page_lock_unfairness=1",
-            "EOF",
-            "sudo sysctl --system | grep -E 'swappiness|compaction_proactiveness|page_lock_unfairness' || true",
-        ]
-    root_lines += [
-        'echo "--- Updating system Flatpaks ---"',
-        'sudo flatpak update --system --assumeyes || true',
-        'sudo flatpak uninstall --system --unused --assumeyes || true',
-    ]
-    if plan.get("restart_decky"):
-        root_lines += [
-            'echo "--- Restarting Decky Loader (plugin_loader.service) ---"',
-            'sudo systemctl restart plugin_loader.service',
-            'sleep 2',
-            'systemctl is-active plugin_loader.service',
-        ]
-    root_lines += [
-        'rm -rf "$STAGE/downloads" "$STAGE/Mako" "$STAGE/helix_tmp"',
-        'echo "STEAMOS_DOCTOR_ROOT_UPDATES_OK"',
-    ]
 
-    lines += [
-        "cat > \"$WORK/update_root.sh\" <<'ROOTEOF'",
-        *root_lines,
-        "ROOTEOF",
-        'chmod +x "$WORK/update_root.sh"',
-        'echo "STEAMOS_DOCTOR_USER_UPDATES_OK"',
-    ]
+        lines += [
+            "cat > \"$WORK/update_root.sh\" <<'ROOTEOF'",
+            *root_lines,
+            "ROOTEOF",
+            'chmod +x "$WORK/update_root.sh"',
+        ]
+    else:
+        lines += [
+            'rm -f "$WORK/update_root.sh"',
+            'rm -rf "$STAGE/downloads" "$STAGE/Mako" "$STAGE/HelixSR-Manager" "$STAGE/helix_tmp" "$STAGE/mako_tmp"',
+        ]
+
+    lines.append('echo "STEAMOS_DOCTOR_USER_UPDATES_OK"')
     return "\n".join(lines) + "\n"
 
 
@@ -380,14 +586,25 @@ def apply_updates(
 
     print("=== steamos-doctor :: Update Plan ===")
     print("User-space steps (no sudo):")
-    for s in plan["user_steps"]:
-        print(f"  - {s}")
-    print("Root steps (via interactive `ssh -t` + `~/.local/share/steamos-doctor/update_root.sh`):")
-    for s in plan["root_steps"]:
-        print(f"  - {s}")
+    if plan["user_steps"]:
+        for s in plan["user_steps"]:
+            print(f"  - {s}")
+    else:
+        print("  - (none)")
+
+    if plan["root_steps"]:
+        print("Root steps (via interactive `ssh -t` + `~/.local/share/steamos-doctor/update_root.sh`):")
+        for s in plan["root_steps"]:
+            print(f"  - {s}")
+    else:
+        print("Root steps: none (no sudo required)")
 
     if dry_run:
         print("\n[DRY-RUN] No changes were made on the remote device.")
+        return 0
+
+    if not plan["user_steps"] and not plan["root_steps"]:
+        print("\nEverything is already up to date. No remote changes needed.")
         return 0
 
     user_script = _build_remote_user_script(plan)
@@ -398,6 +615,10 @@ def apply_updates(
     if proc.returncode != 0:
         print(f"User-space update failed (exit {proc.returncode}).", file=sys.stderr)
         return proc.returncode
+
+    if not plan["root_steps"]:
+        print("\nAll user-space updates completed cleanly (no sudo/root changes required)!")
+        return 0
 
     if skip_root:
         print("\n[--no-root] Skipped root step. Run manually on the device anytime:")

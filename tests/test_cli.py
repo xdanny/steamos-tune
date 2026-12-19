@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from steamos_doctor import cli
+from steamos_doctor.hardware import resolve_hardware_profile
+
+
+def _healthy_deck_data() -> dict:
+    return {
+        "system": {
+            "hostname": "steamdeck",
+            "user": "deck",
+            "product": "Galileo",
+            "sys_vendor": "Valve",
+            "bios": "F7G0112",
+            "os_id": "steamos",
+            "os_name": "SteamOS",
+            "steamos_version": "3.9",
+            "steamos_build": "20261110.100",
+            "steamos_branch": "main",
+            "kernel": "6.14.0-valve1-1-neptune",
+            "session_mode": "game_mode",
+            "drm_card": "card0",
+            "gpu_pci_vendor": "0x1002",
+            "gpu_pci_device": "0x1435",
+            "panel_width": 800,
+            "panel_height": 1280,
+            "panel_refresh_hz": 90,
+            "has_battery": True,
+        },
+        "storage_memory": {
+            "disks": [
+                {"mount": "/", "total_gb": 5.0, "avail_gb": 1.8, "used_pct": 64.0},
+                {"mount": "/home", "total_gb": 930.0, "avail_gb": 310.5, "used_pct": 66.6},
+            ],
+            "ram_total_gb": 14.5,
+            "ram_avail_gb": 11.2,
+            "zram_gb": 8.0,
+        },
+        "tuning": {
+            "sched_ext_state": "enabled",
+            "sched_ext_ops": "lavd",
+            "steamos_scheduler": "lavd",
+            "steamos_cpu_boost": "enabled",
+            "ntsync_present": True,
+            "ntsync_accessible": True,
+            "sysctl": {
+                "vm.swappiness": "10",
+                "vm.compaction_proactiveness": "0",
+                "vm.page_lock_unfairness": "1",
+            },
+        },
+        "decky": {
+            "service_active": True,
+            "version": "v3.2.0",
+            "plugins": [
+                {"dir": "Mako", "name": "MAKO", "version": "5.8.0"},
+                {"dir": "HelixSR-Manager", "name": "HelixSR Manager", "version": "1.4.0"},
+            ],
+        },
+        "mako": {
+            "installed": True,
+            "plugin_version": "5.8.0",
+            "renderer_version": "5.8.0",
+            "flatpak_branches": ["25.08"],
+            "shaders_state": "ready",
+            "vrr_lease_running": True,
+            "validate": {"ok": True, "output": "OK"},
+            "profiles": [
+                {
+                    "name": "Cyberpunk 2077",
+                    "mode": "balanced",
+                    "flow_scale": 0.8,
+                    "adaptive": True,
+                    "target_fps": 90,
+                    "anti_lag": True,
+                    "motion_boost": "medium",
+                }
+            ],
+        },
+        "proton": {
+            "steam_global_compat": "GE-Proton11-19",
+            "steam_custom_tools": [{"dir": "GE-Proton11-19", "version": "1776000000 GE-Proton11-19"}],
+            "heroic_protons": [{"dir": "GE-Proton-latest", "version": "1776000000 GE-Proton11-19"}],
+        },
+        "flatpak": {
+            "heroic_version": "2.20.1",
+            "heroic_runtime_branch": "25.08",
+            "mesa_gl_versions": ["25.08:26.0.3"],
+        },
+        "games": {
+            "steam": [
+                {"appid": "1174180", "name": "Red Dead Redemption 2", "launch_options": "~/.local/bin/mako-run %command%"}
+            ],
+            "heroic": [
+                {
+                    "id": "Cyberpunk2077",
+                    "exe": "Cyberpunk2077.exe",
+                    "proton": "Proton - GE-Proton-latest",
+                    "verbose_logs": False,
+                    "launcher_args": "",
+                }
+            ],
+            "optiscaler": [
+                {
+                    "path": "~/Games/Heroic/Cyberpunk 2077/bin/x64/OptiScaler.ini",
+                    "dx12": "ffx",
+                    "dx11": "auto",
+                    "fsr_index": "0",
+                }
+            ],
+            "helixsr_manager_version": "1.4.0",
+        },
+        "game_checks": [
+            {"game": "Red Dead Redemption 2", "async_compute": "true"},
+            {"game": "Cyberpunk 2077", "FrameGeneration": "Off"},
+        ],
+    }
+
+
+class TestEvaluateFindings(unittest.TestCase):
+    def setUp(self) -> None:
+        self.deck_data = _healthy_deck_data()
+        self.deck_hw = resolve_hardware_profile(self.deck_data["system"])
+
+    def test_healthy_deck_has_zero_warn_and_zero_action(self) -> None:
+        upstream = {
+            "mako": {"label": "MAKO", "repo": "eugeniosegala/MAKO", "version": "5.8.0", "published": "2026-11-01"},
+            "decky": {"label": "Decky Loader", "repo": "SteamDeckHomebrew/decky-loader", "version": "3.2.0", "published": "2026-10-15"},
+            "helixsr_manager": {"label": "HelixSR Manager", "repo": "PeroTuncay/DeckyHelixSRManager", "version": "1.4.0", "published": "2026-10-20"},
+            "heroic": {"label": "Heroic", "repo": "Heroic-Games-Launcher/HeroicGamesLauncher", "version": "2.20.1", "published": "2026-10-10"},
+            "ge_proton": {"label": "GE-Proton", "repo": "GloriousEggroll/proton-ge-custom", "version": "GE-Proton11-19", "published": "2026-11-12"},
+        }
+        findings = cli.evaluate_findings(self.deck_data, self.deck_hw, upstream=upstream)
+        severities = [f["severity"] for f in findings]
+        self.assertNotIn("WARN", severities)
+        self.assertNotIn("ACTION", severities)
+        self.assertGreaterEqual(severities.count("OK"), 5)
+
+    def test_vanilla_deck_without_decky_mako_heroic(self) -> None:
+        vanilla = {
+            "system": {"product": "Jupiter", "os_id": "steamos"},
+            "storage_memory": {"disks": [{"mount": "/home", "total_gb": 256.0, "avail_gb": 180.0, "used_pct": 30.0}]},
+            "tuning": {"sched_ext_state": "enabled", "sched_ext_ops": "lavd", "ntsync_present": False, "ntsync_accessible": False, "sysctl": {"vm.swappiness": "10"}},
+            "decky": {"service_active": False, "version": None, "plugins": []},
+            "mako": {"installed": False},
+            "proton": {"steam_global_compat": None, "steam_custom_tools": [], "heroic_protons": []},
+            "flatpak": {"heroic_version": None, "heroic_runtime_branch": None, "mesa_gl_versions": []},
+            "games": {"steam": [], "heroic": [], "optiscaler": [], "helixsr_manager_version": None},
+            "game_checks": [],
+        }
+        hw = resolve_hardware_profile(vanilla["system"])
+        findings = cli.evaluate_findings(vanilla, hw)
+        areas = {f["area"] for f in findings}
+        self.assertNotIn("Decky", areas)
+        self.assertNotIn("MAKO", areas)
+        self.assertNotIn("Heroic", areas)
+        self.assertNotIn("HelixSR", areas)
+        self.assertFalse(any(f["severity"] == "ACTION" for f in findings))
+
+    def test_drifted_optiscaler_dx12_dx11_and_fsr_index(self) -> None:
+        data = copy.deepcopy(self.deck_data)
+        data["games"]["optiscaler"] = [
+            {"path": "~/Games/CP2077/OptiScaler.ini", "dx12": "dlss", "dx11": "auto", "fsr_index": "1"},
+            {"path": "~/Games/GodOfWar/OptiScaler.ini", "dx12": "ffx", "dx11": "fsr22", "fsr_index": "0"},
+        ]
+        findings = cli.evaluate_findings(data, self.deck_hw)
+        helix_warns = [f["message"] for f in findings if f["area"] == "HelixSR" and f["severity"] == "WARN"]
+        self.assertEqual(len(helix_warns), 3)
+        self.assertTrue(any("Dx12Upscaler" in m for m in helix_warns))
+        self.assertTrue(any("Dx11Upscaler" in m for m in helix_warns))
+        self.assertTrue(any("UpscalerIndex" in m for m in helix_warns))
+
+    def test_mako_missing_renderer_mismatch_and_heavy_profile(self) -> None:
+        data = copy.deepcopy(self.deck_data)
+        data["mako"]["renderer_version"] = None
+        data["mako"]["shaders_state"] = "missing"
+        data["mako"]["profiles"] = [{"name": "Heavy", "mode": "quality", "flow_scale": "1.0", "anti_lag": False}]
+        findings = cli.evaluate_findings(data, self.deck_hw)
+        mako_acts = [f for f in findings if f["area"] == "MAKO" and f["severity"] == "ACTION"]
+        mako_warns = [f for f in findings if f["area"] == "MAKO" and f["severity"] == "WARN"]
+        self.assertTrue(any("native MAKO Renderer is missing" in f["message"] for f in mako_acts))
+        self.assertTrue(any("shaders state" in f["message"] for f in mako_warns))
+        self.assertTrue(any("quality @ 1.0" in f["message"] for f in mako_warns))
+
+        # Desktop RTX PC should NOT receive the handheld quality @ 1.0 warning
+        desktop_hw = resolve_hardware_profile({"product": "Desktop", "chassis_type": "3", "has_battery": False, "gpu_pci_vendor": "0x10de"})
+        desktop_findings = cli.evaluate_findings(data, desktop_hw)
+        self.assertFalse(any("quality @ 1.0" in f["message"] for f in desktop_findings))
+
+    def test_dead_decky_service_and_conflicting_plugins(self) -> None:
+        data = copy.deepcopy(self.deck_data)
+        data["decky"]["service_active"] = False
+        data["decky"]["plugins"].append({"dir": "decky-lsfg-vk", "name": "LSFG-VK", "version": "1.0.0"})
+        findings = cli.evaluate_findings(data, self.deck_hw)
+        decky_acts = [f["message"] for f in findings if f["area"] == "Decky" and f["severity"] == "ACTION"]
+        self.assertTrue(any("plugin_loader.service" in m for m in decky_acts))
+        self.assertTrue(any("LSFG-VK" in m for m in decky_acts))
+
+    def test_heroic_checks_with_and_without_ntsync_and_leftover_benchmark_flags(self) -> None:
+        data = copy.deepcopy(self.deck_data)
+        data["games"]["heroic"] = [
+            {
+                "id": "CP2077",
+                "exe": "Cyberpunk2077.exe",
+                "proton": "Proton - GE-Proton10-26",
+                "verbose_logs": True,
+                "launcher_args": "-benchmark --launcher-skip",
+            }
+        ]
+        data["games"]["steam"] = [
+            {
+                "appid": "292030",
+                "name": "The Witcher 3",
+                "launch_options": "~/lsfg ~/.local/bin/mako-run %command% -benchmark",
+            }
+        ]
+        # 1. With NTSYNC active: emits Heroic NTSYNC INFO + verbose WARN + benchmark WARN
+        with_ntsync = cli.evaluate_findings(data, self.deck_hw)
+        heroic_msgs = [(f["severity"], f["message"]) for f in with_ntsync if f["area"] == "Heroic"]
+        self.assertTrue(any(sev == "INFO" and "GE-Proton11+" in msg for sev, msg in heroic_msgs))
+        self.assertTrue(any(sev == "WARN" and "Verbose logging" in msg for sev, msg in heroic_msgs))
+        self.assertTrue(any(sev == "WARN" and "benchmark flags" in msg for sev, msg in heroic_msgs))
+        launch_msgs = [(f["severity"], f["message"]) for f in with_ntsync if f["area"] == "Launch Options"]
+        self.assertTrue(any(sev == "ACTION" and "mixes LSFG and mako-run" in msg for sev, msg in launch_msgs))
+        self.assertTrue(any(sev == "WARN" and "leftover benchmark" in msg for sev, msg in launch_msgs))
+
+        # 2. Without NTSYNC: suppresses NTSYNC INFO, but STILL emits verbose & benchmark WARNs
+        data["tuning"]["ntsync_present"] = False
+        data["tuning"]["ntsync_accessible"] = False
+        without_ntsync = cli.evaluate_findings(data, self.deck_hw)
+        heroic_no_nt = [(f["severity"], f["message"]) for f in without_ntsync if f["area"] == "Heroic"]
+        self.assertFalse(any("GE-Proton11+" in msg for _, msg in heroic_no_nt))
+        self.assertTrue(any(sev == "WARN" and "Verbose logging" in msg for sev, msg in heroic_no_nt))
+        self.assertTrue(any(sev == "WARN" and "benchmark flags" in msg for sev, msg in heroic_no_nt))
+
+    def test_numeric_ge_proton_and_semver_prerelease_sorting(self) -> None:
+        self.assertGreater(cli._norm_ver("GE-Proton10-26"), cli._norm_ver("GE-Proton10-9"))
+        self.assertGreater(cli._norm_ver("GE-Proton11-2"), cli._norm_ver("GE-Proton9-27"))
+        self.assertGreater(cli._norm_ver("3.1.2"), cli._norm_ver("3.1.2-pre2"))
+        self.assertGreater(cli._norm_ver("3.1.2-pre2"), cli._norm_ver("3.1.2-pre1"))
+        self.assertEqual(cli._norm_ver("5.8"), cli._norm_ver("5.8.0"))
+
+        data = copy.deepcopy(self.deck_data)
+        data["proton"]["steam_custom_tools"] = [
+            {"dir": "GE-Proton9-27", "version": "1999999999 GE-Proton9-27"},
+            {"dir": "GE-Proton10-9", "version": "1888888888 GE-Proton10-9"},
+            {"dir": "GE-Proton10-26", "version": "1777777777 GE-Proton10-26"},
+        ]
+        data["proton"]["heroic_protons"] = []
+        upstream = {
+            "ge_proton": {
+                "label": "GE-Proton",
+                "repo": "GloriousEggroll/proton-ge-custom",
+                "version": "GE-Proton11-2",
+                "published": "2026-11-01",
+            }
+        }
+        findings = cli.evaluate_findings(data, self.deck_hw, upstream=upstream)
+        ge_updates = [f for f in findings if f["area"] == "Updates" and "GE-Proton" in f["message"]]
+        self.assertEqual(len(ge_updates), 1)
+        self.assertEqual(ge_updates[0]["severity"], "ACTION")
+        self.assertIn("`GE-Proton10-26` -> latest `GE-Proton11-2`", ge_updates[0]["message"])
+
+
+class TestRenderersAndCli(unittest.TestCase):
+    def test_render_terminal_and_markdown_have_zero_none_and_zero_empty_backticks(self) -> None:
+        for sample in ({}, _healthy_deck_data()):
+            data = copy.deepcopy(sample)
+            if data:
+                data["mako_benchmark"] = [{"width": 1280, "height": 800, "mode": "balanced", "flow_scale": 0.8, "avg_gpu_ms": 2.84}]
+                data["mako"]["profiles"].append({"name": "Pipe|Back`tick", "mode": None, "flow_scale": None})
+            hw = resolve_hardware_profile(data.get("system", {}))
+            findings = cli.evaluate_findings(data, hw)
+
+            term = cli.render_terminal("deck@192.168.0.228", data, hw, findings, no_color=True)
+            md = cli.render_markdown("deck@192.168.0.228", data, hw, findings)
+
+            self.assertNotIn("None", term)
+            self.assertNotIn("None", md)
+            self.assertNotIn("``", md)
+            self.assertNotIn("\x1b[", term)
+            self.assertIn("Summary:", term)
+            self.assertIn("## System Overview", md)
+
+    def test_ansi_color_stripping_and_main_exit_codes_and_out_file(self) -> None:
+        data = _healthy_deck_data()
+        # Force one ACTION finding via dead Decky service
+        action_data = copy.deepcopy(data)
+        action_data["decky"]["service_active"] = False
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "report.txt"
+            fake_tty = mock.MagicMock(wraps=io.StringIO())
+            fake_tty.isatty.return_value = True
+
+            with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
+                os.environ.pop("NO_COLOR", None)
+                with mock.patch("steamos_doctor.cli.run_remote_collector", return_value=data):
+                    with mock.patch("sys.stdout", fake_tty):
+                        rc_ok = cli.main(["deck@192.168.0.228", "-o", str(out_file)])
+
+            self.assertEqual(rc_ok, 0)
+            saved = out_file.read_text(encoding="utf-8")
+            self.assertNotIn("\x1b[", saved)
+            self.assertIn("Summary:", saved)
+            self.assertNotIn("None", saved)
+
+            with mock.patch("steamos_doctor.cli.run_remote_collector", return_value=action_data):
+                with mock.patch("sys.stdout", io.StringIO()):
+                    rc_act = cli.main(["deck@192.168.0.228", "--json"])
+            self.assertEqual(rc_act, 1)
+
+            with mock.patch("steamos_doctor.cli.run_remote_collector", side_effect=RuntimeError("SSH timeout")):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    rc_err = cli.main(["deck@192.168.0.228"])
+            self.assertEqual(rc_err, 2)
+
+    def test_remote_collector_py_compiles_cleanly(self) -> None:
+        code = compile(cli.REMOTE_COLLECTOR_PY, "<REMOTE_COLLECTOR_PY>", "exec")
+        self.assertIsNotNone(code)
+
+
+if __name__ == "__main__":
+    unittest.main()

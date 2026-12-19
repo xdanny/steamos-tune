@@ -1,27 +1,33 @@
 # steamos-doctor Demo Video (HyperFrames)
 
-A 22-second, 1920×1080 @ 30fps deterministic HTML/GSAP promo video for **`steamos-doctor`**, built with [HyperFrames](https://github.com/heygen-com/hyperframes).
+A 17.5-second, 1920x1080 @ 30fps deterministic HTML/GSAP cinematic hardware & terminal demo for **`steamos-doctor`**, built with [HyperFrames](https://github.com/heygen-com/hyperframes).
 
-## Structure
+## Scenes
 
-- `index.html` — Root composition (`main`, 22s, 1920×1080), ambient OLED backdrop, progress hairline, and editable composition variables.
-- `compositions/scene1-hook.html` — **0.0s–4.2s**: Kinetic title intro (frame-0 thumbnail ready), emblem SVG draw-on, zero-dependency & read-only badges.
-- `compositions/scene2-audit.html` — **4.2s–10.6s**: Animated terminal typing `./steamos-doctor deck@steamdeck.local --check-updates --bench-mako` with staggered hardware detection and `[OK]` audit badges.
-- `compositions/scene3-benchmarks.html` — **10.6s–18.2s**: Animated bar charts and metric counters for verified Steam Deck OLED gains (Kernel NTSYNC on Cyberpunk 2077 + MAKO v5.8.0 "Pandora" GPU profile tuning).
-- `compositions/scene4-outro.html` — **18.2s–22.0s**: Cross-platform pills (`Linux · macOS · WSL · Windows`), `github.com/xdanny/steamos-doctor` CTA, crisp fade-out.
+- `compositions/scene1-deck-pushin.html` (**0.0s - 4.0s**): Matte-black Steam Deck OLED hardware silhouette in studio rim lighting, waking into `ssh deck@steamdeck.local` with a smooth camera push-in through the 16:10 OLED bezel.
+- `compositions/scene2-terminal.html` (**4.0s - 10.5s**): Full-bleed `#0b0e14` terminal running `--check-updates`, streaming terse ANSI diagnostics, then applying updates (`--apply-updates`) to `Summary: 9 OK | 0 WARN | 0 ACTION`.
+- `compositions/scene3-pullback-hud.html` (**10.5s - 15.0s**): Smooth camera pull-back to the Steam Deck OLED displaying an authentic Linux Gamescope/MangoHud telemetry overlay with a live frametime graph smoothing from jagged spikes to locked 11.8 ms (`Cyberpunk 2077 | HLX FSR 4 Lite | MAKO FG v5.8.0`).
+- `compositions/scene4-outro.html` (**15.0s - 17.5s**): Minimal monospace outro (`steamos-doctor` + `github.com/xdanny/steamos-doctor`) with blinking cursor and fade to black.
+
+## Outputs
+
+- `out/steamos-doctor-demo.mp4` - 1920x1080 @ 30fps master video
+- `out/steamos-doctor-demo.webp` - 960px @ 15fps looping animated WebP for GitHub README
+- `out/steamos-doctor-demo.gif` - 800px @ 12fps palette-optimized GIF fallback
+- `out/snapshots/contact-sheet.jpg` - Keyframe contact sheet
 
 ## Commands
 
 ```bash
 # Lint composition syntax and timelines
-npx hyperframes lint
+npx hyperframes lint --verbose
 
 # Full check (lint + headless Chrome runtime & layout audit)
-npx hyperframes check
+npx hyperframes check --no-browser-gpu
 
-# Interactive live preview in browser
-npx hyperframes preview
+# Capture verification snapshots
+npx hyperframes snapshot --no-browser-gpu
 
-# Render 1080p30 MP4 (requires FFmpeg + unzip for managed Chrome)
-npx hyperframes render --fps 30 --quality high --output out/steamos-doctor-demo.mp4
+# Render 1080p30 MP4 (requires ffmpeg + ffprobe on PATH)
+npx hyperframes render --fps 30 --quality high --no-browser-gpu --output out/steamos-doctor-demo.mp4
 ```

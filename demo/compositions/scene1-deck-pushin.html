@@ -1,0 +1,333 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: #050608;
+      font-family: "JetBrains Mono", monospace;
+    }
+    #s1-stage {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: radial-gradient(ellipse 68% 58% at 50% 47%, #12151c 0%, #090b0f 48%, #050608 100%);
+    }
+    #s1-studio-rim {
+      position: absolute;
+      left: 160px;
+      top: 150px;
+      width: 1600px;
+      height: 120px;
+      background: radial-gradient(ellipse 58% 60% at 50% 80%, rgba(148, 163, 184, 0.08) 0%, transparent 72%);
+      pointer-events: none;
+    }
+    #s1-floor-shadow {
+      position: absolute;
+      left: 220px;
+      top: 785px;
+      width: 1480px;
+      height: 130px;
+      background: radial-gradient(ellipse 50% 50% at 50% 50%, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0.42) 52%, transparent 76%);
+      pointer-events: none;
+    }
+    #s1-power-glow {
+      position: absolute;
+      left: 1330px;
+      top: 218px;
+      width: 88px;
+      height: 36px;
+      background: radial-gradient(ellipse 50% 50% at 50% 60%, rgba(241, 90, 36, 0.36) 0%, transparent 72%);
+      pointer-events: none;
+    }
+    #s1-deck-rig {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      transform-origin: 960px 540px;
+      will-change: transform;
+    }
+    #s1-deck-svg {
+      position: absolute;
+      left: 160px;
+      top: 210px;
+      width: 1600px;
+      height: 660px;
+      overflow: visible;
+    }
+    #s1-oled-screen {
+      position: absolute;
+      left: 536px;
+      top: 275px;
+      width: 848px;
+      height: 530px;
+      border-radius: 7px;
+      background: #0b0e14;
+      overflow: hidden;
+    }
+    #s1-screen-wake-veil {
+      position: absolute;
+      inset: 0;
+      background: #040507;
+      pointer-events: none;
+      z-index: 4;
+    }
+    #s1-screen-terminal {
+      position: absolute;
+      inset: 0;
+      padding: 48px 46px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      gap: 18px;
+      z-index: 2;
+    }
+    #s1-ssh-line {
+      font-size: 28px;
+      line-height: 1.4;
+      font-weight: 500;
+      color: #e6edf3;
+    }
+    .s1-prompt-user { color: #4ade80; font-weight: 600; }
+    .s1-prompt-sep { color: #8b99ad; }
+    .s1-prompt-path { color: #7dd3fc; }
+    #s1-cursor {
+      display: inline-block;
+      width: 13px;
+      height: 28px;
+      background: #e6edf3;
+      vertical-align: -5px;
+      margin-left: 3px;
+    }
+    #s1-conn-line {
+      font-size: 20px;
+      line-height: 1.5;
+      color: #94a3b8;
+      opacity: 0;
+    }
+    #s1-conn-ok { color: #4ade80; font-weight: 600; }
+    #s1-remote-prompt {
+      font-size: 24px;
+      line-height: 1.45;
+      color: #e6edf3;
+      opacity: 0;
+    }
+    #s1-cursor-2 {
+      display: inline-block;
+      width: 12px;
+      height: 24px;
+      background: #f15a24;
+      vertical-align: -4px;
+      margin-left: 3px;
+    }
+    #s1-glass-sheen {
+      position: absolute;
+      left: 518px;
+      top: 264px;
+      width: 884px;
+      height: 552px;
+      border-radius: 18px;
+      background: linear-gradient(118deg, rgba(255, 255, 255, 0.042) 0%, rgba(255, 255, 255, 0.015) 26%, transparent 44%, transparent 100%);
+      pointer-events: none;
+      z-index: 6;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene1-deck-pushin" data-width="1920" data-height="1080">
+    <div id="s1-stage" class="clip" data-start="0" data-duration="4.0" data-track-index="0">
+      <div id="s1-studio-rim" data-layout-ignore="true"></div>
+
+      <div id="s1-deck-rig" data-layout-allow-overflow="true">
+        <div id="s1-floor-shadow" data-layout-ignore="true"></div>
+        <div id="s1-power-glow" data-layout-ignore="true"></div>
+
+        <!-- Custom Industrial-Design Vector Steam Deck OLED Chassis -->
+        <svg id="s1-deck-svg" viewBox="0 0 1600 660" fill="none" xmlns="http://www.w3.org/2000/svg" data-layout-ignore="true">
+          <defs>
+            <linearGradient id="s1-body-grad" x1="800" y1="28" x2="800" y2="636" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#20242c" />
+              <stop offset="10%" stop-color="#171a20" />
+              <stop offset="56%" stop-color="#121419" />
+              <stop offset="100%" stop-color="#0b0d10" />
+            </linearGradient>
+            <linearGradient id="s1-rim-grad" x1="800" y1="28" x2="800" y2="636" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#586375" stop-opacity="0.88" />
+              <stop offset="14%" stop-color="#323844" stop-opacity="0.65" />
+              <stop offset="65%" stop-color="#1b1f27" stop-opacity="0.45" />
+              <stop offset="100%" stop-color="#0c0e12" stop-opacity="0.8" />
+            </linearGradient>
+            <radialGradient id="s1-grip-left" cx="155" cy="400" r="245" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#232730" stop-opacity="0.58" />
+              <stop offset="55%" stop-color="#15181e" stop-opacity="0.22" />
+              <stop offset="100%" stop-color="#0b0d10" stop-opacity="0" />
+            </radialGradient>
+            <radialGradient id="s1-grip-right" cx="1445" cy="400" r="245" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#232730" stop-opacity="0.58" />
+              <stop offset="55%" stop-color="#15181e" stop-opacity="0.22" />
+              <stop offset="100%" stop-color="#0b0d10" stop-opacity="0" />
+            </radialGradient>
+            <linearGradient id="s1-bumper-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#2b303a" />
+              <stop offset="100%" stop-color="#111318" />
+            </linearGradient>
+            <linearGradient id="s1-stick-ring" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#343b47" />
+              <stop offset="45%" stop-color="#1a1d24" />
+              <stop offset="100%" stop-color="#0d0f13" />
+            </linearGradient>
+            <radialGradient id="s1-stick-cap" cx="50%" cy="35%" r="60%">
+              <stop offset="0%" stop-color="#1c2028" />
+              <stop offset="72%" stop-color="#12141a" />
+              <stop offset="100%" stop-color="#0b0d11" />
+            </radialGradient>
+            <linearGradient id="s1-pad-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#1a1e25" />
+              <stop offset="100%" stop-color="#101217" />
+            </linearGradient>
+            <linearGradient id="s1-oled-power" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#ff7a47" />
+              <stop offset="48%" stop-color="#f15a24" />
+              <stop offset="100%" stop-color="#b83c12" />
+            </linearGradient>
+          </defs>
+
+          <!-- L1 & R1 Bumpers, Volume Rocker, Exhaust & Orange OLED Power Button -->
+          <path d="M 104 60 C 142 26, 222 18, 294 22 L 306 44 L 94 74 Z" fill="url(#s1-bumper-grad)" stroke="#3a4250" stroke-width="1" />
+          <path d="M 1496 60 C 1458 26, 1378 18, 1306 22 L 1294 44 L 1506 74 Z" fill="url(#s1-bumper-grad)" stroke="#3a4250" stroke-width="1" />
+          <rect x="348" y="27" width="76" height="9" rx="3" fill="#232832" stroke="#394150" stroke-width="0.9" />
+          <rect x="1012" y="29" width="108" height="6" rx="2" fill="#090a0d" />
+          <rect id="s1-power-btn" x="1186" y="26" width="48" height="10" rx="3.5" fill="url(#s1-oled-power)" stroke="#ff966b" stroke-width="0.8" />
+          <circle id="s1-power-led" cx="1250" cy="31" r="2.8" fill="#e2e8f0" />
+
+          <!-- Main Matte-Black Steam Deck OLED Chassis Silhouette -->
+          <path d="M 260 34 L 1340 34 C 1455 34, 1542 66, 1564 152 C 1582 222, 1588 338, 1574 456 C 1562 558, 1502 632, 1408 636 C 1326 640, 1272 618, 1236 616 L 364 616 C 328 618, 274 640, 192 636 C 98 632, 38 558, 26 456 C 12 338, 18 222, 36 152 C 58 66, 145 34, 260 34 Z" fill="url(#s1-body-grad)" stroke="url(#s1-rim-grad)" stroke-width="2" />
+          <path d="M 260 38 C 148 38, 63 70, 41 154 C 24 222, 18 338, 32 454 C 44 554, 102 626, 194 630 C 266 634, 316 615, 352 612 L 352 38 Z" fill="url(#s1-grip-left)" />
+          <path d="M 1340 38 C 1452 38, 1537 70, 1559 154 C 1576 222, 1582 338, 1568 454 C 1556 554, 1498 626, 1406 630 C 1334 634, 1284 615, 1248 612 L 1248 38 Z" fill="url(#s1-grip-right)" />
+          <path d="M 332 54 C 318 190, 318 460, 344 608" stroke="#0a0c0f" stroke-width="2" opacity="0.65" />
+          <path d="M 1268 54 C 1282 190, 1282 460, 1256 608" stroke="#0a0c0f" stroke-width="2" opacity="0.65" />
+
+          <!-- Left Controls: View, D-pad, Thumbstick, Square Trackpad, STEAM -->
+          <rect x="292" y="84" width="34" height="14" rx="7" fill="#171a21" stroke="#2c323e" stroke-width="1" />
+          <g>
+            <path d="M 111 138 H 145 A 6 6 0 0 1 151 144 V 175 H 182 A 6 6 0 0 1 188 181 V 203 A 6 6 0 0 1 182 209 H 151 V 240 A 6 6 0 0 1 145 246 H 111 A 6 6 0 0 1 105 240 V 209 H 74 A 6 6 0 0 1 68 203 V 181 A 6 6 0 0 1 74 175 H 105 V 144 A 6 6 0 0 1 111 138 Z" fill="#0a0c0f" transform="translate(0, 3)" />
+            <path d="M 111 138 H 145 A 6 6 0 0 1 151 144 V 175 H 182 A 6 6 0 0 1 188 181 V 203 A 6 6 0 0 1 182 209 H 151 V 240 A 6 6 0 0 1 145 246 H 111 A 6 6 0 0 1 105 240 V 209 H 74 A 6 6 0 0 1 68 203 V 181 A 6 6 0 0 1 74 175 H 105 V 144 A 6 6 0 0 1 111 138 Z" fill="#191d24" stroke="#2e3440" stroke-width="1.2" />
+            <circle cx="128" cy="192" r="13" fill="#12151b" />
+          </g>
+          <g>
+            <circle cx="266" cy="192" r="56" fill="#090b0e" stroke="#222731" stroke-width="1.5" />
+            <circle cx="266" cy="195" r="44" fill="#050608" opacity="0.85" />
+            <circle cx="266" cy="192" r="42" fill="url(#s1-stick-ring)" stroke="#3d4554" stroke-width="1.2" />
+            <circle cx="266" cy="192" r="32" fill="url(#s1-stick-cap)" stroke="#242933" stroke-width="1" />
+          </g>
+          <g>
+            <rect x="180" y="294" width="128" height="128" rx="14" fill="#090b0e" />
+            <rect x="184" y="298" width="120" height="120" rx="11" fill="url(#s1-pad-grad)" stroke="#292f3b" stroke-width="1.2" />
+            <line x1="196" y1="300" x2="292" y2="300" stroke="#3c4454" stroke-width="1" opacity="0.6" />
+          </g>
+          <g>
+            <rect x="260" y="454" width="58" height="24" rx="12" fill="#15181e" stroke="#2a303b" stroke-width="1.1" />
+            <text x="289" y="470" text-anchor="middle" fill="#5d6675" font-family="JetBrains Mono, monospace" font-size="9" font-weight="600" letter-spacing="1.2">STEAM</text>
+          </g>
+
+          <!-- Right Controls: Menu, Thumbstick, ABXY, Square Trackpad, Quick Access -->
+          <rect x="1274" y="84" width="34" height="14" rx="7" fill="#171a21" stroke="#2c323e" stroke-width="1" />
+          <g>
+            <circle cx="1334" cy="192" r="56" fill="#090b0e" stroke="#222731" stroke-width="1.5" />
+            <circle cx="1334" cy="195" r="44" fill="#050608" opacity="0.85" />
+            <circle cx="1334" cy="192" r="42" fill="url(#s1-stick-ring)" stroke="#3d4554" stroke-width="1.2" />
+            <circle cx="1334" cy="192" r="32" fill="url(#s1-stick-cap)" stroke="#242933" stroke-width="1" />
+          </g>
+          <g font-family="JetBrains Mono, monospace" font-size="14" font-weight="600" text-anchor="middle">
+            <circle cx="1472" cy="151" r="20" fill="#090b0e" /><circle cx="1472" cy="149" r="18.5" fill="#191d24" stroke="#313846" stroke-width="1.2" /><text x="1472" y="154" fill="#7c8594">Y</text>
+            <circle cx="1431" cy="192" r="20" fill="#090b0e" /><circle cx="1431" cy="190" r="18.5" fill="#191d24" stroke="#313846" stroke-width="1.2" /><text x="1431" y="195" fill="#7c8594">X</text>
+            <circle cx="1513" cy="192" r="20" fill="#090b0e" /><circle cx="1513" cy="190" r="18.5" fill="#191d24" stroke="#313846" stroke-width="1.2" /><text x="1513" y="195" fill="#7c8594">B</text>
+            <circle cx="1472" cy="233" r="20" fill="#090b0e" /><circle cx="1472" cy="231" r="18.5" fill="#191d24" stroke="#313846" stroke-width="1.2" /><text x="1472" y="236" fill="#7c8594">A</text>
+          </g>
+          <g>
+            <rect x="1292" y="294" width="128" height="128" rx="14" fill="#090b0e" />
+            <rect x="1296" y="298" width="120" height="120" rx="11" fill="url(#s1-pad-grad)" stroke="#292f3b" stroke-width="1.2" />
+            <line x1="1308" y1="300" x2="1404" y2="300" stroke="#3c4454" stroke-width="1" opacity="0.6" />
+          </g>
+          <g>
+            <rect x="1282" y="454" width="58" height="24" rx="12" fill="#15181e" stroke="#2a303b" stroke-width="1.1" />
+            <circle cx="1301" cy="466" r="2.2" fill="#687282" /><circle cx="1311" cy="466" r="2.2" fill="#687282" /><circle cx="1321" cy="466" r="2.2" fill="#687282" />
+          </g>
+
+          <!-- Center 7.4" 16:10 OLED Bezel & Speaker Slits -->
+          <rect x="358" y="54" width="884" height="552" rx="18" fill="#040507" stroke="#2a303c" stroke-width="1.6" />
+          <rect x="375" y="64" width="850" height="532" rx="8" fill="#0b0e14" stroke="#151922" stroke-width="1" />
+          <rect x="384" y="609" width="56" height="3.5" rx="1.75" fill="#08090c" />
+          <rect x="1160" y="609" width="56" height="3.5" rx="1.75" fill="#08090c" />
+        </svg>
+
+        <!-- Live OLED Screen Content -->
+        <div id="s1-oled-screen">
+          <div id="s1-screen-wake-veil" data-layout-ignore="true"></div>
+          <div id="s1-screen-terminal">
+            <div id="s1-ssh-line"><span class="s1-prompt-sep">$ </span><span id="s1-ssh-typed"></span><span id="s1-cursor"></span></div>
+            <div id="s1-conn-line" data-layout-ignore="true"><span id="s1-conn-ok">connected</span>  SteamOS 3.7 · Galileo OLED 90Hz</div>
+            <div id="s1-remote-prompt" data-layout-ignore="true"><span class="s1-prompt-user">deck@steamdeck</span><span class="s1-prompt-sep">:</span><span class="s1-prompt-path">~</span><span class="s1-prompt-sep">$ </span><span id="s1-cursor-2"></span></div>
+          </div>
+        </div>
+
+        <div id="s1-glass-sheen" data-layout-ignore="true"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const vars =
+      window.__hyperframes && typeof window.__hyperframes.getVariables === "function"
+        ? window.__hyperframes.getVariables()
+        : {};
+    const targetHost = vars.targetHost || "deck@steamdeck.local";
+    const sshCmd = "ssh " + targetHost;
+
+    const typedEl = document.getElementById("s1-ssh-typed");
+    typedEl.textContent = "";
+
+    const typeProxy = { chars: 0 };
+    const tl = gsap.timeline({ paused: true });
+
+    // Frame 0: Steam Deck OLED chassis visible in studio rim lighting
+    tl.fromTo("#s1-deck-rig", { scale: 0.96, y: 10 }, { scale: 1.0, y: 0, duration: 1.35, ease: "power2.out" }, 0);
+    tl.fromTo("#s1-power-glow", { opacity: 0.45 }, { opacity: 0.95, duration: 0.55, ease: "power2.out" }, 0.04);
+    tl.fromTo("#s1-screen-wake-veil", { opacity: 0.7 }, { opacity: 0, duration: 0.4, ease: "power2.out" }, 0.08);
+
+    // Type `$ ssh deck@steamdeck.local` cleanly early so viewer has ample read time
+    tl.fromTo(
+      typeProxy,
+      { chars: 0 },
+      {
+        chars: sshCmd.length,
+        duration: 0.92,
+        ease: "none",
+        onUpdate: function () {
+          const n = Math.max(0, Math.min(sshCmd.length, Math.round(typeProxy.chars)));
+          typedEl.textContent = sshCmd.slice(0, n);
+        },
+      },
+      0.24
+    );
+
+    tl.to("#s1-cursor", { opacity: 0, duration: 0.04, ease: "none" }, 1.24);
+    tl.to("#s1-conn-line", { opacity: 1, duration: 0.08, ease: "none" }, 1.34);
+    tl.to("#s1-remote-prompt", { opacity: 1, duration: 0.08, ease: "none" }, 1.5);
+
+    // Butter-smooth camera push-in RIGHT THROUGH the OLED bezel into full-frame #0b0e14
+    tl.to("#s1-deck-rig", { scale: 2.38, y: 0, duration: 1.65, ease: "power3.inOut" }, 2.25);
+    tl.to("#s1-glass-sheen", { opacity: 0, duration: 0.65, ease: "power2.in" }, 2.75);
+    tl.to("#s1-floor-shadow", { opacity: 0, duration: 0.48, ease: "power2.in" }, 2.45);
+    tl.to("#s1-power-glow", { opacity: 0, duration: 0.48, ease: "power2.in" }, 2.45);
+    tl.to("#s1-screen-terminal", { opacity: 0, duration: 0.3, ease: "power2.in" }, 3.5);
+
+    window.__timelines = window.__timelines || {};
+    window.__timelines["scene1-deck-pushin"] = tl;
+    tl.seek(0);
+  </script>
+</template>

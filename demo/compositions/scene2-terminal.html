@@ -1,0 +1,254 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: #0b0e14;
+      font-family: "JetBrains Mono", monospace;
+    }
+
+    /* Full-bleed authentic dark Linux terminal — ZERO floating cards or SaaS chrome */
+    #s2-stage {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      background: #0b0e14;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    #s2-terminal-canvas {
+      padding: 64px 88px 28px 88px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      font-size: 28px;
+      line-height: 1.42;
+      letter-spacing: -0.015em;
+      color: #d6dde8;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .s2-line {
+      white-space: pre;
+      height: 40px;
+      display: flex;
+      align-items: center;
+    }
+
+    .col-tag {
+      display: inline-block;
+      width: 9.5ch;
+      flex-shrink: 0;
+    }
+
+    .col-key {
+      display: inline-block;
+      width: 10ch;
+      flex-shrink: 0;
+    }
+
+    .col-chk {
+      display: inline-block;
+      width: 4ch;
+      flex-shrink: 0;
+    }
+
+    .col-app-key {
+      display: inline-block;
+      width: 9ch;
+      flex-shrink: 0;
+    }
+
+    .s2-hidden {
+      opacity: 0;
+    }
+
+    .s2-gap {
+      height: 18px;
+    }
+
+    .s2-gap-sm {
+      height: 6px;
+    }
+
+    /* Authentic flat ANSI terminal palette (high contrast > 5.5:1 on #0b0e14) */
+    .c-prompt-host { color: #4ade80; font-weight: 600; }
+    .c-prompt-sep { color: #8492a6; }
+    .c-cmd { color: #f8fafc; font-weight: 500; }
+    .c-muted { color: #8b98ab; }
+    .c-key { color: #a1b0c4; }
+    .c-val { color: #e6edf3; }
+    .c-cyan { color: #7dd3fc; }
+    .c-ok { color: #4ade80; font-weight: 700; }
+    .c-warn { color: #facc15; font-weight: 700; }
+    .c-action { color: #fb923c; font-weight: 700; }
+    .c-summary-warn { color: #f1f5f9; font-weight: 600; }
+    .c-summary-ok { color: #4ade80; font-weight: 700; }
+
+    .s2-cursor {
+      display: inline-block;
+      width: 14px;
+      height: 30px;
+      background: #e6edf3;
+      margin-left: 3px;
+    }
+
+    .s2-cursor-orange {
+      background: #f15a24;
+    }
+
+    /* Minimal authentic bottom tmux-style status strip */
+    #s2-statusline {
+      height: 38px;
+      padding: 0 36px;
+      background: #07090e;
+      border-top: 1px solid #161b24;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 16px;
+      color: #8492a6;
+      letter-spacing: 0.01em;
+    }
+
+    #s2-status-left,
+    #s2-status-right {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+
+    .s2-status-session { color: #f15a24; font-weight: 600; }
+    .s2-status-active { color: #cbd5e1; }
+  </style>
+
+  <div id="root" data-composition-id="scene2-terminal" data-width="1920" data-height="1080">
+    <div id="s2-stage" class="clip" data-start="0" data-duration="6.5" data-track-index="0">
+      <div id="s2-terminal-canvas">
+        <div id="s2-cmd1-row" class="s2-line"><span class="c-prompt-host">deck@host</span><span class="c-prompt-sep">$ </span><span id="s2-cmd1-typed" class="c-cmd"></span><span id="s2-cursor1" class="s2-cursor"></span></div>
+
+        <div class="s2-gap-sm"></div>
+
+        <div id="s2-out-hw" class="s2-line s2-hidden"><span class="c-key">Hardware : </span><span class="c-val">Steam Deck OLED (Galileo, 1280x800@90Hz)</span></div>
+        <div id="s2-out-ok1" class="s2-line s2-hidden"><span class="c-ok col-tag">[OK]</span><span class="c-key col-key">Kernel</span><span class="c-val">6.11.11-valve26  </span><span class="c-muted">|</span><span class="c-cyan"> /dev/ntsync</span><span class="c-val">  </span><span class="c-muted">|</span><span class="c-cyan"> scx_lavd</span></div>
+        <div id="s2-out-ok2" class="s2-line s2-hidden"><span class="c-ok col-tag">[OK]</span><span class="c-key col-key">HelixSR</span><span class="c-val">7/7 titles configured (</span><span class="c-cyan">HLX FSR 4 Lite</span><span class="c-val">)</span></div>
+        <div id="s2-out-warn" class="s2-line s2-hidden"><span class="c-warn col-tag">[WARN]</span><span class="c-key col-key">Sysctl</span><span class="c-warn">vm.swappiness=60</span><span class="c-muted">  (recommended: 10)</span></div>
+        <div id="s2-out-act" class="s2-line s2-hidden"><span class="c-action col-tag">[ACTION]</span><span class="c-key col-key">Updates</span><span class="c-val">MAKO </span><span class="c-action">5.5.0 -&gt; 5.8.0</span><span class="c-muted"> | </span><span class="c-val">GE-Proton</span><span class="c-action">10-26 -&gt; 11-19</span></div>
+
+        <div class="s2-gap-sm"></div>
+
+        <div id="s2-out-sum1" class="s2-line s2-hidden"><span class="c-summary-warn">Summary: </span><span class="c-ok">7 OK</span><span class="c-muted"> | </span><span class="c-warn">1 WARN</span><span class="c-muted"> | </span><span class="c-action">1 ACTION</span><span class="c-muted">  (0.39s)</span></div>
+
+        <div class="s2-gap"></div>
+
+        <div id="s2-cmd2-row" class="s2-line s2-hidden"><span class="c-prompt-host">deck@host</span><span class="c-prompt-sep">$ </span><span id="s2-cmd2-typed" class="c-cmd"></span><span id="s2-cursor2" class="s2-cursor s2-cursor-orange"></span></div>
+
+        <div class="s2-gap-sm"></div>
+
+        <div id="s2-app-1" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-app-key">sysctl</span><span class="c-val">vm.swappiness=10 applied</span><span class="c-muted">  (/etc/sysctl.d)</span></div>
+        <div id="s2-app-2" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-app-key">mako</span><span class="c-val">MAKO 5.5.0 -&gt; 5.8.0 synced</span><span class="c-muted">  (Pandora · shaders ready)</span></div>
+        <div id="s2-app-3" class="s2-line s2-hidden"><span class="c-ok col-chk">  ✓</span><span class="c-key col-app-key">proton</span><span class="c-val">GE-Proton11-19 installed</span><span class="c-muted">  (compatibilitytools.d)</span></div>
+
+        <div class="s2-gap-sm"></div>
+
+        <div id="s2-out-sum2" class="s2-line s2-hidden"><span class="c-summary-ok">Summary: 9 OK | 0 WARN | 0 ACTION</span><span class="c-muted">  (verified · 0.41s)</span></div>
+      </div>
+
+      <div id="s2-statusline" data-layout-ignore="true">
+        <div id="s2-status-left">
+          <span class="s2-status-session">[steamos-doctor]</span>
+          <span class="s2-status-active">0:ssh*</span>
+          <span>deck@steamdeck.local</span>
+        </div>
+        <div id="s2-status-right">
+          <span>SteamOS 3.7</span>
+          <span>Galileo OLED 1280x800@90Hz</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const vars =
+      window.__hyperframes && typeof window.__hyperframes.getVariables === "function"
+        ? window.__hyperframes.getVariables()
+        : {};
+    const targetHost = vars.targetHost || "deck@steamdeck.local";
+
+    const cmd1 = "./steamos-doctor " + targetHost + " --check-updates";
+    const cmd2 = "./steamos-doctor " + targetHost + " --apply-updates";
+
+    const cmd1El = document.getElementById("s2-cmd1-typed");
+    const cmd2El = document.getElementById("s2-cmd2-typed");
+    cmd1El.textContent = "";
+    cmd2El.textContent = "";
+
+    const proxy1 = { chars: 0 };
+    const proxy2 = { chars: 0 };
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo("#s2-cmd1-row", { opacity: 0 }, { opacity: 1, duration: 0.12, ease: "none" }, 0.02);
+    tl.fromTo("#s2-statusline", { opacity: 0 }, { opacity: 1, duration: 0.25, ease: "power2.out" }, 0.04);
+
+    // Act 2A: Type `--check-updates` (0.08s -> 0.90s)
+    tl.fromTo(
+      proxy1,
+      { chars: 0 },
+      {
+        chars: cmd1.length,
+        duration: 0.82,
+        ease: "none",
+        onUpdate: function () {
+          const n = Math.max(0, Math.min(cmd1.length, Math.round(proxy1.chars)));
+          cmd1El.textContent = cmd1.slice(0, n);
+        },
+      },
+      0.08
+    );
+
+    tl.to("#s2-cursor1", { opacity: 0, duration: 0.04, ease: "none" }, 0.96);
+    tl.to("#s2-out-hw", { opacity: 1, duration: 0.05, ease: "none" }, 1.04);
+    tl.to("#s2-out-ok1", { opacity: 1, duration: 0.05, ease: "none" }, 1.18);
+    tl.to("#s2-out-ok2", { opacity: 1, duration: 0.05, ease: "none" }, 1.32);
+    tl.to("#s2-out-warn", { opacity: 1, duration: 0.05, ease: "none" }, 1.46);
+    tl.to("#s2-out-act", { opacity: 1, duration: 0.05, ease: "none" }, 1.6);
+    tl.to("#s2-out-sum1", { opacity: 1, duration: 0.06, ease: "none" }, 1.78);
+
+    // Act 2B: Type `--apply-updates` (2.30s -> 3.12s)
+    tl.to("#s2-cmd2-row", { opacity: 1, duration: 0.05, ease: "none" }, 2.24);
+    tl.fromTo(
+      proxy2,
+      { chars: 0 },
+      {
+        chars: cmd2.length,
+        duration: 0.82,
+        ease: "none",
+        onUpdate: function () {
+          const n = Math.max(0, Math.min(cmd2.length, Math.round(proxy2.chars)));
+          cmd2El.textContent = cmd2.slice(0, n);
+        },
+      },
+      2.3
+    );
+
+    tl.to("#s2-cursor2", { opacity: 0, duration: 0.04, ease: "none" }, 3.18);
+    tl.to("#s2-app-1", { opacity: 1, duration: 0.05, ease: "none" }, 3.3);
+    tl.to("#s2-app-2", { opacity: 1, duration: 0.05, ease: "none" }, 3.52);
+    tl.to("#s2-app-3", { opacity: 1, duration: 0.05, ease: "none" }, 3.74);
+    tl.to("#s2-out-sum2", { opacity: 1, duration: 0.06, ease: "none" }, 3.98);
+
+    // Generous 2.2s hold on final 9 OK summary before clean fade to #0b0e14
+    tl.to("#s2-terminal-canvas", { opacity: 0, duration: 0.26, ease: "power2.in" }, 6.22);
+    tl.to("#s2-statusline", { opacity: 0, duration: 0.22, ease: "power2.in" }, 6.22);
+
+    window.__timelines = window.__timelines || {};
+    window.__timelines["scene2-terminal"] = tl;
+    tl.seek(0);
+  </script>
+</template>

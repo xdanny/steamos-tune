@@ -2,12 +2,12 @@
   "name": "steamos-doctor-demo",
   "private": true,
   "type": "module",
-  "description": "HyperFrames 1080p30 demo video for steamos-doctor",
+  "description": "HyperFrames 1080p30 cinematic Steam Deck OLED & terminal demo for steamos-doctor",
   "scripts": {
     "dev": "npx --yes hyperframes@0.10.50 preview",
-    "lint": "npx --yes hyperframes@0.10.50 lint",
-    "check": "npx --yes hyperframes@0.10.50 check",
-    "render": "npx --yes hyperframes@0.10.50 render --fps 30 --quality high --output out/steamos-doctor-demo.mp4",
-    "share": "npx --yes hyperframes@0.10.50 share"
+    "lint": "npx --yes hyperframes@0.10.50 lint --verbose",
+    "check": "npx --yes hyperframes@0.10.50 check --no-browser-gpu",
+    "snapshot": "npx --yes hyperframes@0.10.50 snapshot --no-browser-gpu",
+    "render": "npx --yes hyperframes@0.10.50 render --fps 30 --quality high --no-browser-gpu --output out/steamos-doctor-demo.mp4"
   }
 }

@@ -1,5 +1,12 @@
 * text=auto
 *.py text eol=lf
-steamos-doctor text eol=lf
+*.md text eol=lf
 *.sh text eol=lf
+.gitignore text eol=lf
+steamos-doctor text eol=lf
 *.ps1 text eol=crlf
+*.webp binary
+*.gif binary
+*.mp4 binary
+*.png binary
+*.jpg binary
