@@ -1457,7 +1457,7 @@ def _proton_major(name: str) -> int | None:
 
 
 _KNOWN_LAUNCH_WRAPPERS = {"lsfg", "mako-run", "mangohud", "gamescope", "gamemoderun"}
-_ENV_ASSIGN_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_SHORT_ARG_OPTS = {"a", "u", "C", "S"}
 _ENV_REQ_LONG_OPTS = {"--unset", "--chdir", "--split-string", "--argv0"}
 _ENV_OPT_SIG_LONG_OPTS = {"--default-signal", "--ignore-signal", "--block-signal"}

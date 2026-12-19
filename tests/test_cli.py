@@ -689,6 +689,21 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -- FOO=1 %command%'))
         self.assertIsNone(cli.detect_env_after_wrapper('mako-run env --ignore-signal PIPE FOO=1 %command%'))
         self.assertIsNone(cli.detect_env_after_wrapper('mako-run env --ignore-signal FOO=1 %command%'))
+        # Lowercase / mixed-case Linux gaming env vars (e.g. mesa_glthread=true, vblank_mode=0) + CLI `--opt=val` flags
+        self.assertIsNone(
+            cli.detect_env_after_wrapper('mako-run env mesa_glthread=true WINEDLLOVERRIDES="dxgi=n,b" %command%')
+        )
+        self.assertIsNone(cli.detect_env_after_wrapper("mesa_glthread=true vblank_mode=0 mako-run %command%"))
+        self.assertIsNone(
+            cli.detect_env_after_wrapper("mako-run flatpak run --env=FOO=1 com.heroicgameslauncher.hgl %command%")
+        )
+        self.assertIsNone(
+            cli.detect_env_after_wrapper("flatpak run --env=FOO=1 com.heroicgameslauncher.hgl %command%")
+        )
+        self.assertEqual(
+            cli.detect_env_after_wrapper("mako-run mesa_glthread=true %command%"),
+            ("mako-run", ["mesa_glthread=..."]),
+        )
         self.assertIsNotNone(cli.detect_env_after_wrapper('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'))
         self.assertEqual(
             cli.detect_env_after_wrapper('mako-run env -u LD_PRELOAD mywrapper BAR=1 %command%'),
