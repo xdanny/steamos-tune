@@ -17,10 +17,14 @@ import argparse
 import concurrent.futures
 from dataclasses import asdict
 import datetime as _dt
+import glob
 import json
 import os
+from pathlib import Path
 import re
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.error
@@ -52,6 +56,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -380,6 +385,392 @@ def parse_mako_conf(conf_path):
         })
     return profiles
 
+def classify_kernel_journal_probe(rc, out, err, present=True):
+    if not present:
+        return False, "journalctl not found"
+    out_s = (out or "").strip()
+    err_s = (err or "").strip()
+    err_lines = [ln.strip() for ln in err_s.splitlines() if ln.strip()]
+    non_hint = [ln for ln in err_lines if not ln.lower().startswith(("hint:", "users in group"))]
+    err_summary = (non_hint[0] if non_hint else (err_lines[0] if err_lines else ""))[:160]
+    unavail_err_re = re.compile(
+        r"no journal files were (?:found|opened)|insufficient permissions|permission denied|access denied|no persistent journal|not available|no such boot|failed to|timed? ?out",
+        re.I,
+    )
+    if rc != 0:
+        reason = err_summary or (out_s.splitlines()[0].strip()[:160] if out_s else f"journalctl exited with status {rc}")
+        return False, reason
+    if err_s and unavail_err_re.search(err_s):
+        return False, err_summary or "kernel journal unavailable"
+    content_lines = [
+        ln.strip()
+        for ln in out_s.splitlines()
+        if ln.strip() and not (ln.strip().startswith("-- ") and ln.strip().endswith(" --"))
+    ]
+    if not content_lines:
+        reason = err_summary or (out_s.splitlines()[-1].strip()[:160] if out_s else "empty kernel journal output")
+        return False, reason
+    return True, None
+
+def filter_kernel_fault_lines(log_text):
+    if not log_text:
+        return []
+    benign_re = re.compile(
+        r"command line:|in-kernel mce decoding enabled|supports \d+ mce banks|using \d+ mce banks|correctable errors collector initialized",
+        re.I,
+    )
+    mce_err_re = re.compile(
+        r"hardware error|machine check(?:\s+events|\s+exception|\s*:)|\bmce\b.*(?:error|exception|events logged|bank\s+\d|fatal|uncorrected|poison|timeout)",
+        re.I,
+    )
+    amdgpu_err_re = re.compile(
+        r"page fault|ring\s+\S+\s+timeout|ring\s+.*reset|device\s+wedged|gpu\s+reset|asic\s+reset|\bhang\b",
+        re.I,
+    )
+    matched = []
+    for raw_ln in log_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or benign_re.search(ln):
+            continue
+        low = ln.lower()
+        is_hit = False
+        if mce_err_re.search(ln):
+            is_hit = True
+        elif "amdgpu" in low and "lockup_timeout" not in low and "hangcheck" not in low and amdgpu_err_re.search(ln):
+            is_hit = True
+        if is_hit and (not matched or matched[-1] != ln):
+            matched.append(ln)
+    return matched
+
+def parse_coredumpctl_output(txt):
+    if not txt or "no coredumps found" in txt.lower():
+        return {"count": 0, "recent_exes": []}
+    s = txt.lstrip()
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                exes = []
+                for item in reversed(arr):
+                    if isinstance(item, dict) and item.get("exe"):
+                        bn = os.path.basename(str(item["exe"]).replace("\\", "/"))
+                        if bn and bn not in exes:
+                            exes.append(bn)
+                            if len(exes) == 3:
+                                break
+                exes.reverse()
+                return {"count": len(arr), "recent_exes": exes}
+        except Exception:
+            pass
+    rows = []
+    for ln in txt.splitlines():
+        st = ln.strip()
+        if not st or st.startswith("TIME") or "no coredumps" in st.lower():
+            continue
+        cols = st.split()
+        if len(cols) >= 6:
+            rows.append(os.path.basename(cols[-1].replace("\\", "/")))
+    uniq = []
+    for bn in reversed(rows):
+        if bn and bn not in uniq:
+            uniq.append(bn)
+            if len(uniq) == 3:
+                break
+    uniq.reverse()
+    return {"count": len(rows), "recent_exes": uniq}
+
+def read_battery_sysfs(power_root="/sys/class/power_supply"):
+    bat_dirs = sorted(glob.glob(str(Path(power_root) / "BAT*")))
+    if not bat_dirs:
+        return None
+    bdir = Path(bat_dirs[0])
+    def rint(name):
+        t = read_text(bdir / name)
+        if t is None:
+            return None
+        try:
+            return int(t.strip())
+        except ValueError:
+            return None
+    status = (read_text(bdir / "status") or "").strip() or None
+    cap = rint("capacity")
+    cycles = rint("cycle_count")
+    full = rint("energy_full")
+    design = rint("energy_full_design")
+    if not full or not design:
+        full = rint("charge_full")
+        design = rint("charge_full_design")
+    health_pct = round(100.0 * full / design, 1) if (full and design and full > 0 and design > 0) else None
+    p_uw = rint("power_now")
+    if p_uw is not None and p_uw >= 0:
+        power_w = round(p_uw / 1000000.0, 2)
+    else:
+        c_ua = rint("current_now")
+        v_uv = rint("voltage_now")
+        power_w = round((abs(c_ua) * v_uv) / 1000000000000.0, 2) if (c_ua is not None and v_uv is not None) else None
+    return {
+        "present": True,
+        "name": bdir.name,
+        "status": status,
+        "capacity_pct": cap,
+        "health_pct": health_pct,
+        "cycle_count": cycles,
+        "power_w": power_w,
+    }
+
+def parse_binary_shortcuts_vdf(raw):
+    if not raw:
+        return []
+    n = len(raw)
+    def rcstr(pos):
+        end = raw.find(b"\x00", pos)
+        if end == -1:
+            return raw[pos:].decode("utf-8", errors="replace"), n
+        return raw[pos:end].decode("utf-8", errors="replace"), end + 1
+    def rmap(pos):
+        obj = {}
+        while pos < n:
+            tag = raw[pos]
+            pos += 1
+            if tag == 0x08:
+                break
+            key, pos = rcstr(pos)
+            if tag == 0x00:
+                sub, pos = rmap(pos)
+                obj[key] = sub
+            elif tag == 0x01:
+                val_s, pos = rcstr(pos)
+                obj[key] = val_s
+            elif tag == 0x02:
+                if pos + 4 > n:
+                    return obj, n
+                obj[key] = struct.unpack_from("<I", raw, pos)[0]
+                pos += 4
+            elif tag == 0x03:
+                if pos + 4 > n:
+                    return obj, n
+                pos += 4
+            elif tag == 0x07:
+                if pos + 8 > n:
+                    return obj, n
+                obj[key] = struct.unpack_from("<Q", raw, pos)[0]
+                pos += 8
+            else:
+                return obj, n
+        return obj, pos
+    root, _ = rmap(0)
+    smap = next((v for k, v in root.items() if k.lower() == "shortcuts" and isinstance(v, dict)), None)
+    if smap is None:
+        return []
+    out = []
+    for idx_k, entry in smap.items():
+        if not isinstance(entry, dict):
+            continue
+        ci = {str(ek).lower(): ev for ek, ev in entry.items()}
+        raw_aid = ci.get("appid")
+        aid_u32 = (int(raw_aid) & 0xFFFFFFFF) if isinstance(raw_aid, int) else 0
+        rungameid = ((aid_u32 << 32) | 0x02000000) if aid_u32 else 0
+        out.append({
+            "index": str(idx_k),
+            "appid": aid_u32,
+            "rungameid": rungameid,
+            "name": str(ci.get("appname") or "").strip(),
+            "exe": str(ci.get("exe") or "").strip(),
+            "launch_options": str(ci.get("launchoptions") or "").strip(),
+        })
+    return out
+
+def parse_gamescope_vdf_caps(vdf_text):
+    if not vdf_text:
+        return []
+    toks = [
+        ("STR", m.group(1)) if m.group(1) is not None else (m.group(2), m.group(2))
+        for m in re.finditer(r'//[^\r\n]*|"((?:\\.|[^"\\])*)"|([{}])', vdf_text)
+        if m.group(1) is not None or m.group(2) is not None
+    ]
+    n = len(toks)
+    def parse_submap(pos):
+        res = {}
+        while pos < n:
+            tk, tv = toks[pos]
+            if tk == "}":
+                return res, pos + 1
+            if tk == "STR" and pos + 1 < n:
+                nk, nv = toks[pos + 1]
+                if nk == "STR":
+                    res[tv] = nv
+                    pos += 2
+                    continue
+                if nk == "{":
+                    sub, pos = parse_submap(pos + 2)
+                    res[tv] = sub
+                    continue
+            pos += 1
+        return res, pos
+
+    caps = []
+    seen = set()
+    i = 0
+    while i < n:
+        tk, tv = toks[i]
+        if tk == "STR" and tv.lower() == "gamescope" and i + 1 < n and toks[i + 1][0] == "{":
+            gs, next_i = parse_submap(i + 2)
+            ci_gs = {k.lower(): v for k, v in gs.items()}
+            tmap = ci_gs.get("apptargetframerate")
+            dmap = ci_gs.get("disableframelimit") if isinstance(ci_gs.get("disableframelimit"), dict) else {}
+            rmap_gs = ci_gs.get("refreshrate") if isinstance(ci_gs.get("refreshrate"), dict) else {}
+            if isinstance(tmap, dict):
+                for pid, fps_s in tmap.items():
+                    dis = str(dmap.get(pid, "0")).strip().lower() in ("1", "true")
+                    try:
+                        fps_i = int(str(fps_s).strip())
+                    except ValueError:
+                        continue
+                    rhz = None
+                    if pid in rmap_gs:
+                        try:
+                            rhz = int(str(rmap_gs[pid]).strip())
+                        except ValueError:
+                            pass
+                    if not dis and fps_i > 0 and (pid, fps_i) not in seen:
+                        seen.add((pid, fps_i))
+                        caps.append({"profile_id": pid, "target_fps": fps_i, "refresh_hz": rhz})
+            for pid, sub in gs.items():
+                if not isinstance(sub, dict) or pid.lower() in ("apptargetframerate", "disableframelimit", "refreshrate"):
+                    continue
+                ci_sub = {sk.lower(): sv for sk, sv in sub.items()}
+                if "apptargetframerate" in ci_sub:
+                    dis = str(ci_sub.get("disableframelimit", "0")).strip().lower() in ("1", "true")
+                    try:
+                        fps_i = int(str(ci_sub["apptargetframerate"]).strip())
+                    except ValueError:
+                        continue
+                    rhz = None
+                    if "refreshrate" in ci_sub:
+                        try:
+                            rhz = int(str(ci_sub["refreshrate"]).strip())
+                        except ValueError:
+                            pass
+                    if not dis and fps_i > 0 and (pid, fps_i) not in seen:
+                        seen.add((pid, fps_i))
+                        caps.append({"profile_id": pid, "target_fps": fps_i, "refresh_hz": rhz})
+            i = next_i
+            continue
+        i += 1
+    return caps
+
+def parse_mangohud_fps_limits(text):
+    if not text:
+        return []
+    matches = list(re.finditer(r"(?im)^\s*fps_limit\s*=\s*([^\r\n#;]+)", text))
+    if not matches:
+        return []
+    first_slot = matches[-1].group(1).split(",", 1)[0].strip().strip('"').strip("'")
+    if re.fullmatch(r"\d+", first_slot):
+        val = int(first_slot)
+        return [val] if val > 0 else []
+    return []
+
+def extract_mangohud_configfiles_from_lo(lo):
+    if not lo or "MANGOHUD_CONFIGFILE=" not in lo:
+        return []
+    try:
+        toks = shlex.split(lo, posix=True)
+    except ValueError:
+        toks = lo.split()
+    paths = []
+    for tok in toks:
+        if tok.startswith("MANGOHUD_CONFIGFILE="):
+            p = tok.split("=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
+        elif tok.startswith("--env=MANGOHUD_CONFIGFILE="):
+            p = tok.split("MANGOHUD_CONFIGFILE=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
+    return paths
+
+def scan_mangohud_configs(home_dir, cfg_refs, xdg_config_home=None):
+    home_p = Path(home_dir)
+    home_s = str(home_p)
+    cfg_base = Path(xdg_config_home) if xdg_config_home else (home_p / ".config")
+    mh_dir = cfg_base / "MangoHud"
+    global_conf_abs = os.path.abspath(str(mh_dir / "MangoHud.conf"))
+
+    def expand_cfg_path(raw_p):
+        s = str(raw_p).strip().strip('"').strip("'")
+        if s == "~":
+            s = home_s
+        elif s.startswith("~/") or s.startswith("~\\"):
+            s = os.path.join(home_s, s[2:])
+        s = s.replace("$HOME", home_s).replace("${HOME}", home_s)
+        s = os.path.expanduser(s)
+        return os.path.abspath(s)
+
+    refs_by_path = {}
+    ref_candidates = []
+    for item in (cfg_refs or []):
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            raw_p, app_label = item[0], item[1]
+        else:
+            raw_p, app_label = item, "LaunchOptions"
+        if not raw_p:
+            continue
+        abs_p = expand_cfg_path(raw_p)
+        real_p = os.path.realpath(abs_p)
+        if abs_p not in ref_candidates:
+            ref_candidates.append(abs_p)
+        for key_p in (abs_p, real_p):
+            bucket = refs_by_path.setdefault(key_p, [])
+            if app_label and app_label not in bucket:
+                bucket.append(str(app_label))
+
+    candidates = []
+    seen_files = set()
+    raw_cands = [global_conf_abs] + list(sorted(glob.glob(str(mh_dir / "*.conf")))) + ref_candidates
+    for cand in raw_cands:
+        abs_c = os.path.abspath(cand)
+        if not os.path.isfile(abs_c):
+            continue
+        real_c = os.path.realpath(abs_c)
+        if real_c in seen_files:
+            continue
+        seen_files.add(real_c)
+        candidates.append((abs_c, real_c))
+
+    results = []
+    for abs_c, real_c in candidates:
+        try:
+            with open(abs_c, "rb") as fh:
+                txt = fh.read(262144).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lims = parse_mangohud_fps_limits(txt)
+        if not lims:
+            continue
+        is_global = (abs_c == global_conf_abs) or (
+            os.path.isfile(global_conf_abs) and real_c == os.path.realpath(global_conf_abs)
+        )
+        refs = []
+        for key_p in (abs_c, real_c):
+            for lbl in refs_by_path.get(key_p, []):
+                if lbl not in refs:
+                    refs.append(lbl)
+        scope = "active" if (is_global or bool(refs)) else "saved"
+        disp = abs_c
+        norm_abs = abs_c.replace("\\", "/")
+        norm_home = home_s.replace("\\", "/").rstrip("/")
+        if norm_abs.startswith(norm_home + "/"):
+            disp = "~/" + norm_abs[len(norm_home) + 1 :]
+        results.append({
+            "path": disp,
+            "limits": lims,
+            "scope": scope,
+            "is_global": is_global,
+            "referenced_by": refs,
+        })
+    return results
+
 os_rel = {}
 for line in (read_text("/etc/os-release") or "").splitlines():
     if "=" in line:
@@ -416,8 +807,8 @@ mako_cli = HOME / ".local/share/mako-render/bin/mako-cli"
 decky_bin = HOME / "homebrew/services/PluginLoader"
 
 probes = {}
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    probes["ps"] = pool.submit(run, ["ps", "-eo", "comm,args"], 5)
+with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+    probes["ps"] = pool.submit(run, ["ps", "-eo", "pcpu,comm,args"], 5)
     if is_steamos_os and shutil.which("steamos-select-branch"):
         probes["branch"] = pool.submit(run, ["steamos-select-branch", "-c"], 5)
     if not drm["gpu_pci_vendor"] and shutil.which("vulkaninfo"):
@@ -431,13 +822,18 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         probes["mako_val"] = pool.submit(run, [str(mako_cli), "validate"], 8)
     if shutil.which("flatpak"):
         probes["flatpak"] = pool.submit(run, ["flatpak", "list", "--all", "--columns=application,branch,version,runtime"], 10)
+    if shutil.which("journalctl"):
+        probes["journal_b0"] = pool.submit(run, ["journalctl", "-k", "-b", "0", "--no-pager"], 5)
+        probes["journal_b1"] = pool.submit(run, ["journalctl", "-k", "-b", "-1", "--no-pager"], 5)
+    if shutil.which("coredumpctl"):
+        probes["coredump"] = pool.submit(run, ["coredumpctl", "--json=short", "list", "--no-pager", "--since", "-7d"], 5)
     if valid_scan_roots and shutil.which("find"):
         probes["opti_find"] = pool.submit(
             run,
             [
                 "find", "-P", *valid_scan_roots,
                 "-maxdepth", "5",
-                "(", "-name", "Prefixes", "-o", "-iname", "*backup*", ")", "-prune",
+                "(", "-name", "Prefixes", "-o", "-name", "HelixSR-Scaler-backup", "-o", "-iname", "*backup*", ")", "-prune",
                 "-o", "-name", "OptiScaler.ini", "-print",
             ],
             12,
@@ -579,8 +975,13 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                     "launch_options": "",
                 }
 
-    for vdf in glob.glob(str(steam_root / "userdata/*/config/localconfig.vdf")):
+    gamescope_caps = []
+    mangohud_cfg_refs = []
+    for vdf in sorted(glob.glob(str(steam_root / "userdata/*/config/localconfig.vdf"))):
         txt = read_text(vdf, max_bytes=2097152) or ""
+        for cap_item in parse_gamescope_vdf_caps(txt):
+            if cap_item not in gamescope_caps:
+                gamescope_caps.append(cap_item)
         stack = []
         pending = None
         for line in txt.splitlines():
@@ -596,12 +997,91 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 m2 = re.match(r'^"([^"]+)"\s+"((?:\\.|[^"\\])*)"$', s)
                 if m2:
                     k, v = m2.group(1), m2.group(2)
-                    if k == "LaunchOptions" and stack and stack[-1] in steam_games:
-                        steam_games[stack[-1]]["launch_options"] = v
+                    if k == "LaunchOptions":
+                        unesc_lo = v.replace('\\"', '"').replace("\\\\", "\\")
+                        app_id = None
+                        for idx_s, sk in enumerate(stack):
+                            if sk and sk.lower() == "apps" and idx_s + 1 < len(stack) and stack[idx_s + 1]:
+                                app_id = stack[idx_s + 1]
+                        if not app_id and stack and stack[-1]:
+                            app_id = stack[-1]
+                        if app_id and app_id in steam_games:
+                            steam_games[app_id]["launch_options"] = unesc_lo
+                            app_lbl = f"{steam_games[app_id]['name']} ({app_id})"
+                        elif app_id:
+                            app_lbl = f"AppID {app_id}"
+                        else:
+                            app_lbl = "Steam LaunchOptions"
+                        for mcp in extract_mangohud_configfiles_from_lo(unesc_lo):
+                            if (mcp, app_lbl) not in mangohud_cfg_refs:
+                                mangohud_cfg_refs.append((mcp, app_lbl))
                 else:
                     m1 = re.match(r'^"([^"]+)"$', s)
                     if m1:
                         pending = m1.group(1)
+
+    shortcuts_list = []
+    seen_shortcuts = set()
+    for sc_path in sorted(glob.glob(str(steam_root / "userdata/*/config/shortcuts.vdf"))):
+        try:
+            sc_raw = Path(sc_path).read_bytes()
+        except OSError:
+            continue
+        for sc in parse_binary_shortcuts_vdf(sc_raw):
+            sc_key = (sc.get("appid"), sc.get("name"), sc.get("launch_options"))
+            if sc_key in seen_shortcuts:
+                continue
+            seen_shortcuts.add(sc_key)
+            shortcuts_list.append(sc)
+            sc_lbl = f"{sc.get('name') or sc.get('appid') or 'Shortcut'} (shortcut)"
+            for mcp in extract_mangohud_configfiles_from_lo(sc.get("launch_options") or ""):
+                if (mcp, sc_lbl) not in mangohud_cfg_refs:
+                    mangohud_cfg_refs.append((mcp, sc_lbl))
+
+    battery_info = read_battery_sysfs()
+    devcoredump_paths = sorted(glob.glob("/sys/class/drm/card*/device/devcoredump/data"))
+
+    # mako-run wrapper freshness vs installed MAKO plugin configuration.py
+    mako_run_path = HOME / ".local/bin/mako-run"
+    mako_run_info = None
+    if mako_run_path.is_file():
+        try:
+            mr_mtime = os.path.getmtime(mako_run_path)
+            mr_txt = read_text(mako_run_path, max_bytes=16384) or ""
+            m_fmt = re.search(r"mako-wrapper-format:\s*([^\s\r\n]+)", mr_txt)
+            mr_fmt = m_fmt.group(1).strip() if m_fmt else None
+            cfg_cands = [
+                HOME / "homebrew/plugins/Mako/py_modules/mako/configuration.py",
+                HOME / "homebrew/plugins/Mako/py_modules/mako_plugin/configuration.py",
+                *[Path(p) for p in sorted(glob.glob(str(HOME / "homebrew/plugins/Mako/py_modules/*/configuration.py")))],
+            ]
+            cfg_py = next((p for p in cfg_cands if p.is_file()), None)
+            cfg_mtime = os.path.getmtime(cfg_py) if cfg_py else None
+            exp_fmt = None
+            if cfg_py:
+                cfg_txt = read_text(cfg_py, max_bytes=65536) or ""
+                m_ef = re.search(r"mako-wrapper-format:\s*([^\s\"'\r\n]+)", cfg_txt)
+                if m_ef:
+                    exp_fmt = m_ef.group(1).strip()
+            older_by = round(cfg_mtime - mr_mtime, 1) if cfg_mtime is not None else 0.0
+            mako_run_info = {
+                "present": True,
+                "mtime": round(mr_mtime, 1),
+                "plugin_config_path": str(cfg_py).replace(str(HOME) + "/", "~/") if cfg_py else None,
+                "plugin_config_mtime": round(cfg_mtime, 1) if cfg_mtime is not None else None,
+                "older_by_sec": older_by,
+                "wrapper_format": mr_fmt,
+                "expected_wrapper_format": exp_fmt,
+            }
+        except OSError:
+            pass
+
+    optiscaler_orphans = []
+    heroic_root = HOME / "Games/Heroic"
+    for orphan_name in ("OptiScaler.ini", ".decky-optiscaler.json", "d3d12.dll", "dxgi.dll", "winmm.dll"):
+        op = heroic_root / orphan_name
+        if op.is_file():
+            optiscaler_orphans.append(f"~/Games/Heroic/{orphan_name}")
 
     heroic_games = []
     for cfg_path in sorted(glob.glob(str(HOME / ".var/app/com.heroicgameslauncher.hgl/config/heroic/GamesConfig/*.json"))):
@@ -610,15 +1090,23 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         j = read_json(cfg_path) or {}
         for k, v in j.items():
             if isinstance(v, dict) and "wineVersion" in v:
+                h_exe = os.path.basename(v.get("targetExe") or v.get("winePrefix") or k)
                 heroic_games.append({
                     "id": k,
-                    "exe": os.path.basename(v.get("targetExe") or v.get("winePrefix") or k),
+                    "exe": h_exe,
                     "proton": (v.get("wineVersion") or {}).get("name"),
                     "wrappers": [w.get("exe") for w in (v.get("wrapperOptions") or []) if isinstance(w, dict)],
                     "verbose_logs": bool(v.get("verboseLogs")),
                     "gamemode": bool(v.get("useGameMode")),
                     "launcher_args": v.get("launcherArgs") or "",
                 })
+                for env_opt in (v.get("enviromentOptions") or v.get("environmentOptions") or []):
+                    if isinstance(env_opt, dict) and env_opt.get("key") == "MANGOHUD_CONFIGFILE" and env_opt.get("value"):
+                        ref_pair = (str(env_opt["value"]), f"{h_exe} (Heroic)")
+                        if ref_pair not in mangohud_cfg_refs:
+                            mangohud_cfg_refs.append(ref_pair)
+
+    mangohud_fps_limits = scan_mangohud_configs(HOME, mangohud_cfg_refs, os.environ.get("XDG_CONFIG_HOME"))
 
     game_checks = []
     def find_compat_file(appid, rel_path):
@@ -711,6 +1199,26 @@ _, cpu_boost, _ = probe_res("boost")
 _, decky_active, _ = probe_res("decky")
 _, fp_all, _ = probe_res("flatpak")
 _, opti_out, _ = probe_res("opti_find")
+jb0_rc, jb0_out, jb0_err = probe_res("journal_b0")
+jb1_rc, jb1_out, jb1_err = probe_res("journal_b1")
+cd_rc, cd_out, cd_err = probe_res("coredump")
+if "coredump" in probes and cd_rc != 0 and ("unrecognized option" in cd_err.lower() or "unknown option" in cd_err.lower()):
+    _, cd_out, _ = run(["coredumpctl", "list", "--no-pager", "--since", "-7d"], timeout=5)
+
+mangoapp_cpu_pct = 0.0
+for pln in ps_out.splitlines():
+    ps_parts = pln.strip().split(None, 2)
+    if len(ps_parts) >= 2 and ps_parts[1] == "mangoapp":
+        try:
+            mangoapp_cpu_pct = round(mangoapp_cpu_pct + float(ps_parts[0]), 1)
+        except ValueError:
+            pass
+
+jb0_avail, jb0_err_reason = classify_kernel_journal_probe(jb0_rc, jb0_out, jb0_err, present=("journal_b0" in probes))
+jb1_avail, jb1_err_reason = classify_kernel_journal_probe(jb1_rc, jb1_out, jb1_err, present=("journal_b1" in probes))
+cur_boot_faults = filter_kernel_fault_lines(jb0_out)
+prev_boot_faults = filter_kernel_fault_lines(jb1_out)
+coredumps_7d = parse_coredumpctl_output(cd_out)
 
 vk_lines = [
     l.strip()
@@ -735,7 +1243,7 @@ data["system"] = {
     "sys_vendor": (read_text("/sys/class/dmi/id/sys_vendor") or "").strip(),
     "chassis_type": (read_text("/sys/class/dmi/id/chassis_type") or "").strip(),
     "bios": (read_text("/sys/class/dmi/id/bios_version") or "").strip(),
-    "has_battery": bool(glob.glob("/sys/class/power_supply/BAT*")),
+    "has_battery": bool(battery_info),
     "os_id": os_rel.get("ID"),
     "os_name": os_rel.get("PRETTY_NAME"),
     "os_variant": os_rel.get("VARIANT_ID") or os_rel.get("VARIANT"),
@@ -839,6 +1347,7 @@ data["mako"] = {
     "shaders_state": (mako_shaders or {}).get("state"),
     "vrr_lease_running": "mako-vrr-lease" in ps_out,
     "validate": mako_validate,
+    "mako_run": mako_run_info,
     "profiles": mako_profiles,
 }
 
@@ -857,7 +1366,11 @@ data["flatpak"] = {
 optiscalers = []
 seen_inis = set()
 for ini_path in sorted(l.strip() for l in opti_out.splitlines() if l.strip()):
-    if ini_path in seen_inis or ini_path == str(HOME / "Games/Heroic/OptiScaler.ini"):
+    if (
+        ini_path in seen_inis
+        or ini_path == str(HOME / "Games/Heroic/OptiScaler.ini")
+        or "helixsr-scaler-backup" in ini_path.lower()
+    ):
         continue
     seen_inis.add(ini_path)
     txt = read_text(ini_path) or ""
@@ -873,12 +1386,37 @@ for ini_path in sorted(l.strip() for l in opti_out.splitlines() if l.strip()):
         "dx12": ini_get("Dx12Upscaler"),
         "dx11": ini_get("Dx11Upscaler"),
         "fsr_index": ini_get("UpscalerIndex", fsr_sec.group(1)) if fsr_sec else None,
+        "log_to_file": ini_get("LogToFile"),
+        "log_level": ini_get("LogLevel"),
+        "watermark": ini_get("Fsr4EnableWatermark"),
     })
+
+data["battery"] = battery_info
+data["kernel_faults"] = {
+    "current_boot_available": jb0_avail,
+    "current_boot_error": jb0_err_reason,
+    "current_boot_count": len(cur_boot_faults),
+    "current_boot_samples": cur_boot_faults[:5],
+    "previous_boot_available": jb1_avail,
+    "previous_boot_error": jb1_err_reason,
+    "previous_boot_count": len(prev_boot_faults),
+    "previous_boot_samples": prev_boot_faults[:5],
+    "devcoredump_present": bool(devcoredump_paths),
+    "devcoredump_paths": devcoredump_paths,
+}
+data["coredumps_7d"] = coredumps_7d
+data["overlays"] = {
+    "gamescope_caps": gamescope_caps,
+    "mangohud_fps_limits": mangohud_fps_limits,
+    "mangoapp_cpu_pct": mangoapp_cpu_pct,
+}
 
 data["games"] = {
     "steam": list(steam_games.values()),
+    "shortcuts": shortcuts_list,
     "heroic": heroic_games,
     "optiscaler": optiscalers,
+    "optiscaler_orphans": optiscaler_orphans,
     "helixsr_manager_version": next((p["version"] for p in plugins if "helix" in p["dir"].lower()), None),
 }
 
@@ -916,6 +1454,492 @@ print(json.dumps(data))
 def _proton_major(name: str) -> int | None:
     m = re.search(r"(?:GE-Proton|Proton[ _-])(\d+)", name or "", re.I)
     return int(m.group(1)) if m else None
+
+
+_KNOWN_LAUNCH_WRAPPERS = {"lsfg", "mako-run", "mangohud", "gamescope", "gamemoderun"}
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_SHORT_ARG_OPTS = {"a", "u", "C", "S"}
+_ENV_REQ_LONG_OPTS = {"--unset", "--chdir", "--split-string", "--argv0"}
+_ENV_OPT_SIG_LONG_OPTS = {"--default-signal", "--ignore-signal", "--block-signal"}
+
+
+def classify_kernel_journal_probe(
+    rc: int,
+    out: str,
+    err: str,
+    present: bool = True,
+) -> tuple[bool, str | None]:
+    """
+    Determine whether a `journalctl -k -b <boot>` probe actually read kernel journal entries.
+    Returns `(available, error_reason)`.
+    """
+    if not present:
+        return False, "journalctl not found"
+    out_s = (out or "").strip()
+    err_s = (err or "").strip()
+    err_lines = [ln.strip() for ln in err_s.splitlines() if ln.strip()]
+    non_hint = [ln for ln in err_lines if not ln.lower().startswith(("hint:", "users in group"))]
+    err_summary = (non_hint[0] if non_hint else (err_lines[0] if err_lines else ""))[:160]
+    unavail_err_re = re.compile(
+        r"no journal files were (?:found|opened)|insufficient permissions|permission denied|access denied|no persistent journal|not available|no such boot|failed to|timed? ?out",
+        re.I,
+    )
+    if rc != 0:
+        reason = err_summary or (out_s.splitlines()[0].strip()[:160] if out_s else f"journalctl exited with status {rc}")
+        return False, reason
+    if err_s and unavail_err_re.search(err_s):
+        return False, err_summary or "kernel journal unavailable"
+    content_lines = [
+        ln.strip()
+        for ln in out_s.splitlines()
+        if ln.strip() and not (ln.strip().startswith("-- ") and ln.strip().endswith(" --"))
+    ]
+    if not content_lines:
+        reason = err_summary or (out_s.splitlines()[-1].strip()[:160] if out_s else "empty kernel journal output")
+        return False, reason
+    return True, None
+
+
+def filter_kernel_fault_lines(log_text: str) -> list[str]:
+    """
+    Extract real kernel AMDGPU faults/hangs/resets and MCE hardware errors from
+    `journalctl -k` output while excluding kernel cmdline (`amdgpu.lockup_timeout=...`)
+    and benign boot initialization lines (`MCE: In-kernel MCE decoding enabled`).
+    """
+    if not log_text:
+        return []
+    benign_re = re.compile(
+        r"command line:|in-kernel mce decoding enabled|supports \d+ mce banks|using \d+ mce banks|correctable errors collector initialized",
+        re.I,
+    )
+    mce_err_re = re.compile(
+        r"hardware error|machine check(?:\s+events|\s+exception|\s*:)|\bmce\b.*(?:error|exception|events logged|bank\s+\d|fatal|uncorrected|poison|timeout)",
+        re.I,
+    )
+    amdgpu_err_re = re.compile(
+        r"page fault|ring\s+\S+\s+timeout|ring\s+.*reset|device\s+wedged|gpu\s+reset|asic\s+reset|\bhang\b",
+        re.I,
+    )
+    matched: list[str] = []
+    for raw_ln in log_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or benign_re.search(ln):
+            continue
+        low = ln.lower()
+        is_hit = False
+        if mce_err_re.search(ln):
+            is_hit = True
+        elif "amdgpu" in low and "lockup_timeout" not in low and "hangcheck" not in low and amdgpu_err_re.search(ln):
+            is_hit = True
+        if is_hit and (not matched or matched[-1] != ln):
+            matched.append(ln)
+    return matched
+
+
+def parse_coredumpctl_output(txt: str) -> dict[str, Any]:
+    """Parse `coredumpctl --json=short list` (or table output) into count + last 3 distinct exe basenames."""
+    if not txt or "no coredumps found" in txt.lower():
+        return {"count": 0, "recent_exes": []}
+    s = txt.lstrip()
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                exes: list[str] = []
+                for item in reversed(arr):
+                    if isinstance(item, dict) and item.get("exe"):
+                        bn = os.path.basename(str(item["exe"]).replace("\\", "/"))
+                        if bn and bn not in exes:
+                            exes.append(bn)
+                            if len(exes) == 3:
+                                break
+                exes.reverse()
+                return {"count": len(arr), "recent_exes": exes}
+        except Exception:
+            pass
+    rows: list[str] = []
+    for ln in txt.splitlines():
+        st = ln.strip()
+        if not st or st.startswith("TIME") or "no coredumps" in st.lower():
+            continue
+        cols = st.split()
+        if len(cols) >= 6:
+            rows.append(os.path.basename(cols[-1].replace("\\", "/")))
+    uniq: list[str] = []
+    for bn in reversed(rows):
+        if bn and bn not in uniq:
+            uniq.append(bn)
+            if len(uniq) == 3:
+                break
+    uniq.reverse()
+    return {"count": len(rows), "recent_exes": uniq}
+
+
+def parse_binary_shortcuts_vdf(raw: bytes) -> list[dict[str, Any]]:
+    """Zero-dependency binary VDF parser for Steam `userdata/*/config/shortcuts.vdf`."""
+    if not raw:
+        return []
+    n = len(raw)
+
+    def rcstr(pos: int) -> tuple[str, int]:
+        end = raw.find(b"\x00", pos)
+        if end == -1:
+            return raw[pos:].decode("utf-8", errors="replace"), n
+        return raw[pos:end].decode("utf-8", errors="replace"), end + 1
+
+    def rmap(pos: int) -> tuple[dict[str, Any], int]:
+        obj: dict[str, Any] = {}
+        while pos < n:
+            tag = raw[pos]
+            pos += 1
+            if tag == 0x08:
+                break
+            key, pos = rcstr(pos)
+            if tag == 0x00:
+                sub, pos = rmap(pos)
+                obj[key] = sub
+            elif tag == 0x01:
+                val_s, pos = rcstr(pos)
+                obj[key] = val_s
+            elif tag == 0x02:
+                if pos + 4 > n:
+                    return obj, n
+                obj[key] = struct.unpack_from("<I", raw, pos)[0]
+                pos += 4
+            elif tag == 0x03:
+                if pos + 4 > n:
+                    return obj, n
+                pos += 4
+            elif tag == 0x07:
+                if pos + 8 > n:
+                    return obj, n
+                obj[key] = struct.unpack_from("<Q", raw, pos)[0]
+                pos += 8
+            else:
+                return obj, n
+        return obj, pos
+
+    root, _ = rmap(0)
+    smap = next((v for k, v in root.items() if k.lower() == "shortcuts" and isinstance(v, dict)), None)
+    if smap is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for idx_k, entry in smap.items():
+        if not isinstance(entry, dict):
+            continue
+        ci = {str(ek).lower(): ev for ek, ev in entry.items()}
+        raw_aid = ci.get("appid")
+        aid_u32 = (int(raw_aid) & 0xFFFFFFFF) if isinstance(raw_aid, int) else 0
+        rungameid = ((aid_u32 << 32) | 0x02000000) if aid_u32 else 0
+        out.append({
+            "index": str(idx_k),
+            "appid": aid_u32,
+            "rungameid": rungameid,
+            "name": str(ci.get("appname") or "").strip(),
+            "exe": str(ci.get("exe") or "").strip(),
+            "launch_options": str(ci.get("launchoptions") or "").strip(),
+        })
+    return out
+
+
+def parse_gamescope_vdf_caps(vdf_text: str) -> list[dict[str, Any]]:
+    """Extract active per-app Steam QAM Gamescope frame caps from `localconfig.vdf`."""
+    if not vdf_text:
+        return []
+    toks = [
+        ("STR", m.group(1)) if m.group(1) is not None else (m.group(2), m.group(2))
+        for m in re.finditer(r'//[^\r\n]*|"((?:\\.|[^"\\])*)"|([{}])', vdf_text)
+        if m.group(1) is not None or m.group(2) is not None
+    ]
+    n = len(toks)
+
+    def parse_submap(pos: int) -> tuple[dict[str, Any], int]:
+        res: dict[str, Any] = {}
+        while pos < n:
+            tk, tv = toks[pos]
+            if tk == "}":
+                return res, pos + 1
+            if tk == "STR" and pos + 1 < n:
+                nk, nv = toks[pos + 1]
+                if nk == "STR":
+                    res[tv] = nv
+                    pos += 2
+                    continue
+                if nk == "{":
+                    sub, pos = parse_submap(pos + 2)
+                    res[tv] = sub
+                    continue
+            pos += 1
+        return res, pos
+
+    caps: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    i = 0
+    while i < n:
+        tk, tv = toks[i]
+        if tk == "STR" and tv.lower() == "gamescope" and i + 1 < n and toks[i + 1][0] == "{":
+            gs, next_i = parse_submap(i + 2)
+            ci_gs = {k.lower(): v for k, v in gs.items()}
+            tmap = ci_gs.get("apptargetframerate")
+            dmap = ci_gs.get("disableframelimit") if isinstance(ci_gs.get("disableframelimit"), dict) else {}
+            rmap_gs = ci_gs.get("refreshrate") if isinstance(ci_gs.get("refreshrate"), dict) else {}
+            if isinstance(tmap, dict):
+                for pid, fps_s in tmap.items():
+                    dis = str(dmap.get(pid, "0")).strip().lower() in ("1", "true")
+                    try:
+                        fps_i = int(str(fps_s).strip())
+                    except ValueError:
+                        continue
+                    rhz = None
+                    if pid in rmap_gs:
+                        try:
+                            rhz = int(str(rmap_gs[pid]).strip())
+                        except ValueError:
+                            pass
+                    if not dis and fps_i > 0 and (pid, fps_i) not in seen:
+                        seen.add((pid, fps_i))
+                        caps.append({"profile_id": pid, "target_fps": fps_i, "refresh_hz": rhz})
+            for pid, sub in gs.items():
+                if not isinstance(sub, dict) or pid.lower() in ("apptargetframerate", "disableframelimit", "refreshrate"):
+                    continue
+                ci_sub = {sk.lower(): sv for sk, sv in sub.items()}
+                if "apptargetframerate" in ci_sub:
+                    dis = str(ci_sub.get("disableframelimit", "0")).strip().lower() in ("1", "true")
+                    try:
+                        fps_i = int(str(ci_sub["apptargetframerate"]).strip())
+                    except ValueError:
+                        continue
+                    rhz = None
+                    if "refreshrate" in ci_sub:
+                        try:
+                            rhz = int(str(ci_sub["refreshrate"]).strip())
+                        except ValueError:
+                            pass
+                    if not dis and fps_i > 0 and (pid, fps_i) not in seen:
+                        seen.add((pid, fps_i))
+                        caps.append({"profile_id": pid, "target_fps": fps_i, "refresh_hz": rhz})
+            i = next_i
+            continue
+        i += 1
+    return caps
+
+
+def parse_mangohud_fps_limits(text: str) -> list[int]:
+    """Extract the active launch `fps_limit` value (first slot of last assignment) from a MangoHud config."""
+    if not text:
+        return []
+    matches = list(re.finditer(r"(?im)^\s*fps_limit\s*=\s*([^\r\n#;]+)", text))
+    if not matches:
+        return []
+    first_slot = matches[-1].group(1).split(",", 1)[0].strip().strip('"').strip("'")
+    if re.fullmatch(r"\d+", first_slot):
+        val = int(first_slot)
+        return [val] if val > 0 else []
+    return []
+
+
+def extract_mangohud_configfiles_from_lo(lo: str) -> list[str]:
+    """Extract `MANGOHUD_CONFIGFILE=<path>` (and Flatpak `--env=MANGOHUD_CONFIGFILE=<path>`) values from LaunchOptions."""
+    if not lo or "MANGOHUD_CONFIGFILE=" not in lo:
+        return []
+    try:
+        toks = shlex.split(lo, posix=True)
+    except ValueError:
+        toks = lo.split()
+    paths: list[str] = []
+    for tok in toks:
+        if tok.startswith("MANGOHUD_CONFIGFILE="):
+            p = tok.split("=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
+        elif tok.startswith("--env=MANGOHUD_CONFIGFILE="):
+            p = tok.split("MANGOHUD_CONFIGFILE=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
+    return paths
+
+
+def scan_mangohud_configs(
+    home_dir: str | Path,
+    cfg_refs: list[tuple[str, str] | str] | None,
+    xdg_config_home: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Discover MangoHud config files containing an active positive launch `fps_limit`,
+    tagging each entry with `scope` (`"active"` if global `MangoHud.conf` or referenced
+    via `MANGOHUD_CONFIGFILE=`, else `"saved"` for unreferenced `*.conf` presets).
+    """
+    home_p = Path(home_dir)
+    home_s = str(home_p)
+    cfg_base = Path(xdg_config_home) if xdg_config_home else (home_p / ".config")
+    mh_dir = cfg_base / "MangoHud"
+    global_conf_abs = os.path.abspath(str(mh_dir / "MangoHud.conf"))
+
+    def expand_cfg_path(raw_p: str) -> str:
+        s = str(raw_p).strip().strip('"').strip("'")
+        if s == "~":
+            s = home_s
+        elif s.startswith("~/") or s.startswith("~\\"):
+            s = os.path.join(home_s, s[2:])
+        s = s.replace("$HOME", home_s).replace("${HOME}", home_s)
+        s = os.path.expanduser(s)
+        return os.path.abspath(s)
+
+    refs_by_path: dict[str, list[str]] = {}
+    ref_candidates: list[str] = []
+    for item in (cfg_refs or []):
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            raw_p, app_label = item[0], item[1]
+        else:
+            raw_p, app_label = str(item), "LaunchOptions"
+        if not raw_p:
+            continue
+        abs_p = expand_cfg_path(str(raw_p))
+        real_p = os.path.realpath(abs_p)
+        if abs_p not in ref_candidates:
+            ref_candidates.append(abs_p)
+        for key_p in (abs_p, real_p):
+            bucket = refs_by_path.setdefault(key_p, [])
+            if app_label and str(app_label) not in bucket:
+                bucket.append(str(app_label))
+
+    candidates: list[tuple[str, str]] = []
+    seen_files: set[str] = set()
+    raw_cands = [global_conf_abs] + list(sorted(glob.glob(str(mh_dir / "*.conf")))) + ref_candidates
+    for cand in raw_cands:
+        abs_c = os.path.abspath(cand)
+        if not os.path.isfile(abs_c):
+            continue
+        real_c = os.path.realpath(abs_c)
+        if real_c in seen_files:
+            continue
+        seen_files.add(real_c)
+        candidates.append((abs_c, real_c))
+
+    results: list[dict[str, Any]] = []
+    for abs_c, real_c in candidates:
+        try:
+            with open(abs_c, "rb") as fh:
+                txt = fh.read(262144).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lims = parse_mangohud_fps_limits(txt)
+        if not lims:
+            continue
+        is_global = (abs_c == global_conf_abs) or (
+            os.path.isfile(global_conf_abs) and real_c == os.path.realpath(global_conf_abs)
+        )
+        refs: list[str] = []
+        for key_p in (abs_c, real_c):
+            for lbl in refs_by_path.get(key_p, []):
+                if lbl not in refs:
+                    refs.append(lbl)
+        scope = "active" if (is_global or bool(refs)) else "saved"
+        disp = abs_c
+        norm_abs = abs_c.replace("\\", "/")
+        norm_home = home_s.replace("\\", "/").rstrip("/")
+        if norm_abs.startswith(norm_home + "/"):
+            disp = "~/" + norm_abs[len(norm_home) + 1 :]
+        results.append({
+            "path": disp,
+            "limits": lims,
+            "scope": scope,
+            "is_global": is_global,
+            "referenced_by": refs,
+        })
+    return results
+
+
+def is_optiscaler_verbose_logging(log_to_file: Any, log_level: Any) -> bool:
+    """
+    Return True when `OptiScaler.ini` has file logging enabled (`LogToFile=true`) at a
+    verbose level (`0`=Trace, `1`=Debug, `2`=Info, `auto`, or empty). Levels `3` (Warning)
+    and `4` (Error) are quiet and return False.
+    """
+    if str(log_to_file or "").strip().lower() != "true":
+        return False
+    raw_ll = str(log_level if log_level is not None else "").strip().lower()
+    if raw_ll in ("", "auto", "trace", "debug", "info"):
+        return True
+    try:
+        return int(raw_ll) <= 2
+    except ValueError:
+        return False
+
+
+def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | None:
+    """
+    Detect `VAR=val` environment assignments placed AFTER a wrapper executable
+    (`~/lsfg`, `mako-run`, `mangohud`, `gamescope`, `gamemoderun`) and before
+    `%command%` without an intervening `env`, which causes exit-127 launch failures.
+    """
+    if not launch_options or "=" not in launch_options:
+        return None
+    try:
+        toks = shlex.split(launch_options, posix=True)
+    except ValueError:
+        toks = launch_options.split()
+
+    seen_wrapper: str | None = None
+    in_env_cmd = False
+    env_opts_open = False
+    env_expect_arg: str | None = None
+    bad_vars: list[str] = []
+
+    for tok in toks:
+        if tok == "%command%":
+            break
+        if in_env_cmd and env_expect_arg == "req":
+            env_expect_arg = None
+            continue
+        if in_env_cmd and env_expect_arg == "sig":
+            env_expect_arg = None
+            if re.fullmatch(r"[A-Z0-9_,]+", tok):
+                continue
+
+        base = os.path.basename(tok.replace("\\", "/")).lower()
+        if base == "env":
+            in_env_cmd = True
+            env_opts_open = True
+            env_expect_arg = None
+            continue
+
+        if in_env_cmd and env_opts_open and tok.startswith("-"):
+            if tok == "--":
+                env_opts_open = False
+                continue
+            if tok == "-":
+                continue
+            if tok.startswith("--"):
+                if "=" in tok:
+                    continue
+                if tok in _ENV_REQ_LONG_OPTS:
+                    env_expect_arg = "req"
+                elif tok in _ENV_OPT_SIG_LONG_OPTS:
+                    env_expect_arg = "sig"
+                continue
+            for idx, ch in enumerate(tok[1:]):
+                if ch in _ENV_SHORT_ARG_OPTS:
+                    if idx == len(tok) - 2:
+                        env_expect_arg = "req"
+                    break
+            continue
+
+        if _ENV_ASSIGN_RE.match(tok):
+            if in_env_cmd:
+                env_opts_open = False
+            elif seen_wrapper is not None:
+                bad_vars.append(tok.split("=", 1)[0] + "=...")
+            continue
+
+        # Any non-assignment command token ends the `env [OPTION]... [NAME=VALUE]...` prefix
+        in_env_cmd = False
+        env_opts_open = False
+        env_expect_arg = None
+        if base in _KNOWN_LAUNCH_WRAPPERS and seen_wrapper is None:
+            seen_wrapper = tok
+
+    return (seen_wrapper, bad_vars) if (seen_wrapper and bad_vars) else None
 
 
 def _fetch_one_repo(key: str, repo: str, label: str, timeout: float) -> tuple[str, dict[str, str]]:
@@ -1021,6 +2045,80 @@ def evaluate_findings(
             add("WARN", "Storage", f"Root filesystem `/` is {used_pct}% full ({avail_gb} GB free).")
         if mount == "/home" and avail_gb < 20:
             add("WARN", "Storage", f"`/home` has only {avail_gb} GB free (risks shader/update slowdowns).")
+
+    # Battery health check
+    bat = data.get("battery")
+    if isinstance(bat, dict) and bat.get("present") and bat.get("health_pct") is not None:
+        if float(bat["health_pct"]) < 80.0:
+            add(
+                "WARN",
+                "Battery",
+                f"Battery health is degraded at {bat['health_pct']}% of design capacity.",
+                "Recalibrate or consider battery service if portable runtime drops sharply.",
+            )
+
+    # Kernel AMDGPU faults, MCE / undervolt crash audit & coredumps
+    if "kernel_faults" in data:
+        kf = data.get("kernel_faults") or {}
+        cur_cnt = int(kf.get("current_boot_count") or 0)
+        prev_cnt = int(kf.get("previous_boot_count") or 0)
+        has_devcd = bool(kf.get("devcoredump_present"))
+        cur_avail = bool(kf.get("current_boot_available", True))
+        prev_avail = bool(kf.get("previous_boot_available", True))
+        cur_err = str(kf.get("current_boot_error") or "").strip()
+
+        if cur_cnt > 0:
+            sample = (kf.get("current_boot_samples") or [""])[0]
+            detail = f" (`{sample[:140]}`)" if sample else ""
+            add(
+                "ACTION",
+                "GPU/Kernel Stability",
+                f"Current boot has {cur_cnt} kernel AMDGPU/MCE fault(s){' + active DRM devcoredump' if has_devcd else ''}{detail} - indicates an unstable CPU/GPU undervolt or Vulkan layer/driver hang.",
+                "Revert aggressive BIOS/Decky undervolt offsets and inspect `journalctl -k -b 0`.",
+            )
+        elif has_devcd:
+            add(
+                "ACTION",
+                "GPU/Kernel Stability",
+                "Active DRM GPU crash dump (`/sys/class/drm/.../devcoredump`) detected - indicates a recent AMDGPU reset or hang.",
+                "Revert aggressive BIOS/Decky undervolt offsets and inspect `journalctl -k -b 0`.",
+            )
+        elif prev_cnt > 0:
+            sample = (kf.get("previous_boot_samples") or [""])[0]
+            detail = f" (`{sample[:140]}`)" if sample else ""
+            add(
+                "WARN",
+                "GPU/Kernel Stability",
+                f"Previous boot (`-b -1`) logged {prev_cnt} kernel AMDGPU/MCE fault(s){detail}.",
+                "Monitor stability; reduce CPU/GPU undervolt if sudden reboots or freezes recur.",
+            )
+        elif cur_avail and prev_avail:
+            add(
+                "OK",
+                "GPU/Kernel Stability",
+                "Zero kernel AMDGPU faults, ring resets, or MCE hardware errors across current and previous boot.",
+            )
+        elif cur_avail:
+            add(
+                "OK",
+                "GPU/Kernel Stability",
+                "Zero kernel AMDGPU faults, ring resets, or MCE hardware errors on current boot (previous boot journal unavailable).",
+            )
+        else:
+            reason_note = f" ({cur_err})" if cur_err else ""
+            add(
+                "INFO",
+                "GPU/Kernel Stability",
+                f"Kernel journal probe unavailable{reason_note}; could not verify boot-wide AMDGPU/MCE history (no active DRM devcoredump detected).",
+            )
+
+    if "coredumps_7d" in data:
+        kf_cd = data.get("kernel_faults") or {}
+        cd = data.get("coredumps_7d") or {}
+        cd_cnt = int(cd.get("count") or 0)
+        if cd_cnt > 0 and int(kf_cd.get("current_boot_count") or 0) == 0 and not bool(kf_cd.get("devcoredump_present")):
+            exes = ", ".join(cd.get("recent_exes") or []) or "unknown"
+            add("INFO", "Crash Dumps", f"{cd_cnt} user-space coredump(s) in the last 7 days (recent: {exes}).")
 
     tuning = data.get("tuning", {})
     sysctl = tuning.get("sysctl", {})
@@ -1145,8 +2243,102 @@ def evaluate_findings(
         if no_antilag:
             add("INFO", "MAKO", f"Anti-Lag is disabled on {len(no_antilag)} MAKO profile(s).", "Enable `anti_lag = true` to cap DXVK/VKD3D frame queue to 1.")
 
-    optis = data.get("games", {}).get("optiscaler", [])
-    has_helixsr = bool(data.get("games", {}).get("helixsr_manager_version"))
+        mr = mako.get("mako_run")
+        if isinstance(mr, dict) and mr.get("present"):
+            older_sec = float(mr.get("older_by_sec") or 0.0)
+            exp_fmt = mr.get("expected_wrapper_format")
+            cur_fmt = mr.get("wrapper_format")
+            fmt_drift = bool(exp_fmt and cur_fmt != exp_fmt)
+            if older_sec > 60.0:
+                age_str = f"{round(older_sec / 86400.0, 1)}d" if older_sec >= 86400.0 else f"{int(older_sec)}s"
+                fmt_note = f", format `{cur_fmt or 'legacy'}` vs `{exp_fmt}`" if fmt_drift else (f", format `{cur_fmt}`" if cur_fmt else "")
+                mr_msg = f"`~/.local/bin/mako-run` is older than the installed MAKO plugin (`configuration.py` is newer by {age_str}{fmt_note})."
+            elif fmt_drift:
+                mr_msg = f"`~/.local/bin/mako-run` wrapper format drifted (`{cur_fmt or 'legacy'}` vs expected `{exp_fmt}`)."
+            else:
+                mr_msg = ""
+            if mr_msg:
+                add(
+                    "WARN",
+                    "MAKO",
+                    mr_msg,
+                    "Regenerate `~/.local/bin/mako-run` from MAKO Decky settings so latest v5.8+ Anti-Lag & VRR wrapper updates apply.",
+                )
+
+    # Hidden FPS cap & overlay traps (Steam QAM Gamescope caps, MangoHud fps_limit, mangoapp CPU burn)
+    overlays = data.get("overlays") or {}
+    gs_caps = overlays.get("gamescope_caps") or []
+    if mako.get("installed") and gs_caps:
+        low_gs = [c for c in gs_caps if 0 < int(c.get("target_fps") or 0) < hw.default_refresh_hz]
+        if low_gs:
+            preview = ", ".join(f"{str(c.get('profile_id'))[:8]}={c.get('target_fps')}fps" for c in low_gs[:4])
+            more = f" (+{len(low_gs) - 4} more)" if len(low_gs) > 4 else ""
+            add(
+                "WARN",
+                "Frame Pacing",
+                f"Saved Steam QAM Gamescope FPS cap(s) below {hw.default_refresh_hz} Hz ({preview}{more}) - per-game QAM frame limits can halve MAKO 2x FG or drop panel refresh below native {hw.default_refresh_hz} Hz.",
+                "In Steam Quick Access (...) -> Performance, set Frame Limit to Off / native Hz when using MAKO FG.",
+            )
+
+    for mhf in overlays.get("mangohud_fps_limits") or []:
+        low_lims = [lim for lim in (mhf.get("limits") or []) if 0 < int(lim) < hw.default_refresh_hz]
+        if not low_lims:
+            continue
+        lim_str = ",".join(str(x) for x in low_lims)
+        mhp = mhf.get("path") or "MangoHud.conf"
+        norm_mhp = str(mhp).replace("\\", "/")
+        refs = [str(r) for r in (mhf.get("referenced_by") or []) if r]
+        if "is_global" in mhf:
+            is_glob = bool(mhf.get("is_global"))
+        else:
+            is_glob = norm_mhp == "~/.config/MangoHud/MangoHud.conf" or norm_mhp.endswith("/.config/MangoHud/MangoHud.conf")
+        scope = mhf.get("scope")
+        if scope not in ("active", "saved"):
+            scope = "active" if (is_glob or refs) else "saved"
+        if scope == "active":
+            refs_preview = ", ".join(refs[:3]) + (f" (+{len(refs) - 3} more)" if len(refs) > 3 else "")
+            if is_glob and refs_preview:
+                who = f"Global MangoHud config `{mhp}` (referenced by {refs_preview})"
+            elif is_glob:
+                who = f"Global MangoHud config `{mhp}`"
+            elif refs_preview:
+                who = f"Active MangoHud config `{mhp}` (referenced by {refs_preview})"
+            else:
+                who = f"Active MangoHud config `{mhp}`"
+            add(
+                "WARN",
+                "Overlay",
+                f"{who} enforces `fps_limit={lim_str}` (below {hw.default_refresh_hz} Hz).",
+                f"Set `fps_limit=0` in `{mhp}` so MangoHud does not throttle frame pacing.",
+            )
+        else:
+            add(
+                "INFO",
+                "Overlay",
+                f"Saved unreferenced MangoHud config `{mhp}` has `fps_limit={lim_str}` (below {hw.default_refresh_hz} Hz; not global and not referenced via `MANGOHUD_CONFIGFILE`).",
+            )
+
+    mangoapp_cpu = overlays.get("mangoapp_cpu_pct")
+    if mangoapp_cpu is not None and float(mangoapp_cpu) >= 5.0:
+        add(
+            "WARN",
+            "Overlay",
+            f"Steam Performance Overlay (`mangoapp`) is burning {float(mangoapp_cpu):.1f}% CPU mid-session.",
+            "Set Steam Quick Access (...) -> Performance Overlay Level to Off during normal gameplay.",
+        )
+
+    games_d = data.get("games", {})
+    optis = [o for o in (games_d.get("optiscaler") or []) if "helixsr-scaler-backup" not in (o.get("path") or "").lower()]
+    opti_orphans = games_d.get("optiscaler_orphans") or []
+    if opti_orphans:
+        add(
+            "WARN",
+            "OptiScaler",
+            f"Orphaned OptiScaler file(s) in `~/Games/Heroic/` root: {', '.join(opti_orphans)}.",
+            "Delete orphaned OptiScaler DLL/INI files from `~/Games/Heroic/` root (only install inside a specific game's executable directory).",
+        )
+
+    has_helixsr = bool(games_d.get("helixsr_manager_version"))
     if optis and has_helixsr:
         bad_dx12 = [o["path"] for o in optis if (o.get("dx12") or "").lower() != "ffx"]
         bad_dx11 = [
@@ -1166,9 +2358,46 @@ def evaluate_findings(
     elif optis:
         add("INFO", "OptiScaler", f"Detected {len(optis)} OptiScaler.ini config(s) without HelixSR Manager.")
 
-    for g in data.get("games", {}).get("steam", []):
-        g_name = g.get("name") or g.get("appid") or "Unknown Game"
-        lo = g.get("launch_options") or ""
+    if optis:
+        verbose_optis = []
+        watermark_optis = []
+        for o in optis:
+            if is_optiscaler_verbose_logging(o.get("log_to_file"), o.get("log_level")):
+                verbose_optis.append(o["path"])
+            if (o.get("watermark") or "").strip().lower() == "true":
+                watermark_optis.append(o["path"])
+        if verbose_optis or watermark_optis:
+            issues = []
+            if verbose_optis:
+                issues.append(f"verbose disk logging (`LogToFile=true`, `LogLevel<=2` Trace/Debug/Info) in {', '.join(verbose_optis)}")
+            if watermark_optis:
+                issues.append(f"debug watermark (`Fsr4EnableWatermark=true`) in {', '.join(watermark_optis)}")
+            add(
+                "WARN",
+                "OptiScaler",
+                f"Active OptiScaler debug overhead: {'; '.join(issues)}.",
+                "Set `LogToFile=false` (or `LogLevel=3` / `4` for Warning/Error only) and `Fsr4EnableWatermark=false` in OptiScaler.ini.",
+            )
+
+    launch_entries: list[tuple[str, str]] = [
+        (g.get("name") or g.get("appid") or "Unknown Game", g.get("launch_options") or "")
+        for g in (games_d.get("steam") or [])
+    ] + [
+        (f"{sc.get('name') or sc.get('appid') or 'Shortcut'} (shortcut)", sc.get("launch_options") or "")
+        for sc in (games_d.get("shortcuts") or [])
+    ]
+    for g_name, lo in launch_entries:
+        if not lo:
+            continue
+        env_after = detect_env_after_wrapper(lo)
+        if env_after is not None:
+            wrap_tok, bad_vars = env_after
+            add(
+                "ACTION",
+                "Launch Options",
+                f"`{g_name}` places env assignment(s) ({', '.join(bad_vars)}) AFTER wrapper `{wrap_tok}` (fails launch with exit 127).",
+                f"Move `VAR=value` assignments BEFORE `{wrap_tok}` (e.g. `WINEDLLOVERRIDES=... ~/.local/bin/mako-run %command%`).",
+            )
         if "lsfg" in lo.lower() and "mako-run" in lo:
             add("ACTION", "Launch Options", f"`{g_name}` mixes LSFG and mako-run in launch options.", "Remove legacy LSFG wrapper/flags.")
         elif "~/lsfg" in lo:
@@ -1245,6 +2474,32 @@ def _md_esc(val: Any) -> str:
     return _na(val).replace("|", "\\|").replace("`", "'")
 
 
+def _format_battery_summary(bat: dict[str, Any] | None) -> str | None:
+    if not isinstance(bat, dict) or not bat.get("present"):
+        return None
+    cap = f"{bat['capacity_pct']}%" if bat.get("capacity_pct") is not None else "n/a"
+    st = f" ({bat['status']})" if bat.get("status") else ""
+    parts = [f"{cap}{st}"]
+    if bat.get("health_pct") is not None:
+        parts.append(f"Health: {bat['health_pct']}%")
+    if bat.get("cycle_count"):
+        parts.append(f"Cycles: {bat['cycle_count']}")
+    return " | ".join(parts)
+
+
+def _format_battery_markdown(bat: dict[str, Any] | None) -> str | None:
+    if not isinstance(bat, dict) or not bat.get("present"):
+        return None
+    cap = f"{bat['capacity_pct']}%" if bat.get("capacity_pct") is not None else "n/a"
+    st = f" ({bat['status']})" if bat.get("status") else ""
+    parts = [f"- **Battery:** `{_md_esc(f'{cap}{st}')}`"]
+    if bat.get("health_pct") is not None:
+        parts.append(f"**Health:** `{_md_esc(bat['health_pct'])}%`")
+    if bat.get("cycle_count"):
+        parts.append(f"**Cycles:** `{_md_esc(bat['cycle_count'])}`")
+    return " | ".join(parts)
+
+
 def render_markdown(
     host: str,
     data: dict[str, Any],
@@ -1278,6 +2533,7 @@ def render_markdown(
         "## System Overview",
         f"- **Hardware:** `{_md_esc(hw.display_name)}` (`{hw.resolution_str}`, BIOS `{_md_esc(sys_i.get('bios'))}`, DRM `{_md_esc(sys_i.get('drm_card'))}`) | **Session:** `{_md_esc(sys_i.get('session_mode'))}`",
         f"- **OS:** `{_md_esc(os_str)}`{os_meta} | **Kernel:** `{_md_esc(sys_i.get('kernel'))}`",
+        *([bat_md] if (bat_md := _format_battery_markdown(data.get("battery"))) else []),
         f"- **RAM / zram:** `{_na(sm.get('ram_total_gb'))} GB` total (`{_na(sm.get('ram_avail_gb'))} GB` avail) | zram `{_na(sm.get('zram_gb'))} GB`",
         f"- **Scheduler / Boost / NTSYNC:** `{_md_esc(sched_str)}` | CPU Boost `{_md_esc(boost_str)}` | `/dev/ntsync` `{'OK' if tu.get('ntsync_accessible') else 'missing'}`",
         f"- **VM Sysctl:** `swappiness={_na(tu.get('sysctl', {}).get('vm.swappiness'))}`, `compaction_proactiveness={_na(tu.get('sysctl', {}).get('vm.compaction_proactiveness'))}`, `page_lock_unfairness={_na(tu.get('sysctl', {}).get('vm.page_lock_unfairness'))}`",
@@ -1376,6 +2632,7 @@ def render_terminal(
         c("1;36", f"=== steamos-tune v{__version__} :: {_na(host)} ==="),
         f"Hardware : {hw.display_name} ({hw.resolution_str}, BIOS {_na(sys_i.get('bios'))}, {_na(sys_i.get('drm_card'))}) | Session: {_na(sys_i.get('session_mode'))}",
         f"{os_label}: {os_val}{os_meta} | Kernel {_na(sys_i.get('kernel'))}",
+        *([f"Battery  : {bat_t}"] if (bat_t := _format_battery_summary(data.get("battery"))) else []),
         f"Memory   : {_na(sm.get('ram_total_gb'))} GB RAM ({_na(sm.get('ram_avail_gb'))} GB avail) | zram {_na(sm.get('zram_gb'))} GB",
         f"Disks    : {disks_str}",
         f"Tuning   : sched={sched_str} | boost={boost_str} | ntsync={'OK' if tu.get('ntsync_accessible') else 'NO'}",

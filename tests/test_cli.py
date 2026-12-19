@@ -381,5 +381,454 @@ class TestRenderersAndCli(unittest.TestCase):
         self.assertNotIn("**2.8 ms**", md)
 
 
+class TestAuditIntelligencePR3(unittest.TestCase):
+    def setUp(self) -> None:
+        self.deck_data = _healthy_deck_data()
+        self.deck_hw = resolve_hardware_profile(self.deck_data["system"])
+
+    def test_kernel_fault_filter_excludes_cmdline_and_benign_mce_and_flags_faults(self) -> None:
+        benign_dmesg = "\n".join([
+            "Dec 19 10:00:01 steamdeck kernel: Command line: BOOT_IMAGE=/efi/steamos/vmlinuz amdgpu.lockup_timeout=5000,10000,10000,5000 amdgpu.gpu_recovery=1",
+            "Dec 19 10:00:01 steamdeck kernel: Kernel command line: quiet splash amdgpu.hang=0 amdgpu.gpu_reset=1",
+            "Dec 19 10:00:02 steamdeck kernel: MCE: In-kernel MCE decoding enabled.",
+            "Dec 19 10:00:02 steamdeck kernel: mce: CPU0 supports 8 MCE banks",
+        ])
+        self.assertEqual(cli.filter_kernel_fault_lines(benign_dmesg), [])
+
+        fault_dmesg = benign_dmesg + "\n" + "\n".join([
+            "Dec 19 11:12:00 steamdeck kernel: amdgpu 0000:04:00.0: amdgpu: [gfxhub] page fault (src_id:0 ring:24 vmid:3)",
+            "Dec 19 11:12:01 steamdeck kernel: amdgpu 0000:04:00.0: amdgpu: ring gfx_0.0.0 timeout, signaled seq=42, emitted seq=44",
+            "Dec 19 11:12:02 steamdeck kernel: mce: [Hardware Error]: Machine check events logged",
+        ])
+        hits = cli.filter_kernel_fault_lines(fault_dmesg)
+        self.assertEqual(len(hits), 3)
+
+        # Current-boot GPU/MCE fault -> ACTION
+        d_cur = copy.deepcopy(self.deck_data)
+        d_cur["kernel_faults"] = {
+            "current_boot_count": 1,
+            "current_boot_samples": [hits[0]],
+            "previous_boot_count": 0,
+            "previous_boot_samples": [],
+            "devcoredump_present": False,
+        }
+        d_cur["coredumps_7d"] = {"count": 2, "recent_exes": ["Cyberpunk2077.exe", "reaper"]}
+        f_cur = cli.evaluate_findings(d_cur, self.deck_hw)
+        self.assertTrue(any(f["area"] == "GPU/Kernel Stability" and f["severity"] == "ACTION" for f in f_cur))
+
+        # Previous-boot fault -> WARN; user-space coredumps -> INFO
+        d_prev = copy.deepcopy(self.deck_data)
+        d_prev["kernel_faults"] = {
+            "current_boot_count": 0,
+            "current_boot_samples": [],
+            "previous_boot_count": 1,
+            "previous_boot_samples": [hits[1]],
+            "devcoredump_present": False,
+        }
+        d_prev["coredumps_7d"] = cli.parse_coredumpctl_output(
+            '[{"exe":"/usr/bin/reaper"},{"exe":"/home/deck/Games/CP2077/Cyberpunk2077.exe"}]'
+        )
+        self.assertEqual(d_prev["coredumps_7d"], {"count": 2, "recent_exes": ["reaper", "Cyberpunk2077.exe"]})
+        f_prev = cli.evaluate_findings(d_prev, self.deck_hw)
+        self.assertTrue(any(f["area"] == "GPU/Kernel Stability" and f["severity"] == "WARN" for f in f_prev))
+        self.assertTrue(any(f["area"] == "Crash Dumps" and f["severity"] == "INFO" for f in f_prev))
+
+        # Active DRM devcoredump with 0 current-boot journal faults -> clean phrasing (no "0 kernel AMDGPU/MCE fault(s)")
+        d_devcd = copy.deepcopy(self.deck_data)
+        d_devcd["kernel_faults"] = {
+            "current_boot_count": 0,
+            "current_boot_samples": [],
+            "previous_boot_count": 0,
+            "previous_boot_samples": [],
+            "devcoredump_present": True,
+        }
+        f_devcd = cli.evaluate_findings(d_devcd, self.deck_hw)
+        devcd_msgs = [f["message"] for f in f_devcd if f["area"] == "GPU/Kernel Stability" and f["severity"] == "ACTION"]
+        self.assertEqual(len(devcd_msgs), 1)
+        self.assertIn("Active DRM GPU crash dump", devcd_msgs[0])
+        self.assertNotIn("0 kernel AMDGPU/MCE fault", devcd_msgs[0])
+
+        # Clean kernel (both boots available) + 0 coredumps -> OK across current and previous boot
+        d_ok = copy.deepcopy(self.deck_data)
+        d_ok["kernel_faults"] = {
+            "current_boot_available": True,
+            "previous_boot_available": True,
+            "current_boot_count": 0,
+            "previous_boot_count": 0,
+            "devcoredump_present": False,
+        }
+        d_ok["coredumps_7d"] = {"count": 0, "recent_exes": []}
+        f_ok = cli.evaluate_findings(d_ok, self.deck_hw)
+        self.assertTrue(
+            any(
+                f["area"] == "GPU/Kernel Stability"
+                and f["severity"] == "OK"
+                and "across current and previous boot" in f["message"]
+                for f in f_ok
+            )
+        )
+
+        # Only current boot journal available (e.g. volatile journal / first boot, no `-b -1`) -> OK noting previous unavailable
+        d_cur_only = copy.deepcopy(self.deck_data)
+        d_cur_only["kernel_faults"] = {
+            "current_boot_available": True,
+            "previous_boot_available": False,
+            "previous_boot_error": "Specifying boot ID or boot offset has no effect, no persistent journal was found.",
+            "current_boot_count": 0,
+            "previous_boot_count": 0,
+            "devcoredump_present": False,
+        }
+        f_cur_only = cli.evaluate_findings(d_cur_only, self.deck_hw)
+        self.assertTrue(
+            any(
+                f["area"] == "GPU/Kernel Stability"
+                and f["severity"] == "OK"
+                and "current boot (previous boot journal unavailable)" in f["message"]
+                for f in f_cur_only
+            )
+        )
+
+        # Neither boot journal available (permissions / missing journal / timeout) -> INFO instead of unconditional OK
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(0, benign_dmesg, ""),
+            (True, None),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(
+                0,
+                "-- No entries --",
+                "Hint: You are currently not seeing messages from other users and the system.\nNo journal files were opened due to insufficient permissions.",
+            ),
+            (False, "No journal files were opened due to insufficient permissions."),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(1, "", "No journal files were found."),
+            (False, "No journal files were found."),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(0, "-- Logs begin at Sat 2026-12-19 --\n-- No entries --", ""),
+            (False, "-- No entries --"),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(-1, "", "", present=False),
+            (False, "journalctl not found"),
+        )
+
+        d_unavail = copy.deepcopy(self.deck_data)
+        d_unavail["kernel_faults"] = {
+            "current_boot_available": False,
+            "current_boot_error": "No journal files were found.",
+            "previous_boot_available": False,
+            "previous_boot_error": "No journal files were found.",
+            "current_boot_count": 0,
+            "previous_boot_count": 0,
+            "devcoredump_present": False,
+        }
+        f_unavail = cli.evaluate_findings(d_unavail, self.deck_hw)
+        stab_unavail = [f for f in f_unavail if f["area"] == "GPU/Kernel Stability"]
+        self.assertEqual(len(stab_unavail), 1)
+        self.assertEqual(stab_unavail[0]["severity"], "INFO")
+        self.assertIn("Kernel journal probe unavailable", stab_unavail[0]["message"])
+        self.assertIn("No journal files were found.", stab_unavail[0]["message"])
+
+    def test_battery_health_rendering_desktop_skip_and_degraded_warn(self) -> None:
+        d_bat = copy.deepcopy(self.deck_data)
+        d_bat["battery"] = {
+            "present": True,
+            "name": "BAT1",
+            "status": "Not charging",
+            "capacity_pct": 76,
+            "health_pct": 98.1,
+            "cycle_count": 42,
+        }
+        findings_ok = cli.evaluate_findings(d_bat, self.deck_hw)
+        self.assertFalse(any(f["area"] == "Battery" for f in findings_ok))
+        term = cli.render_terminal("deck@host", d_bat, self.deck_hw, findings_ok, no_color=True)
+        md = cli.render_markdown("deck@host", d_bat, self.deck_hw, findings_ok)
+        self.assertIn("Battery  : 76% (Not charging) | Health: 98.1% | Cycles: 42", term)
+        self.assertIn("- **Battery:** `76% (Not charging)` | **Health:** `98.1%` | **Cycles:** `42`", md)
+        self.assertNotIn("\\|", md)
+
+        # Desktop with no battery omits Battery line completely
+        d_nobat = copy.deepcopy(self.deck_data)
+        d_nobat["battery"] = None
+        term_nb = cli.render_terminal("pc@host", d_nobat, self.deck_hw, findings_ok, no_color=True)
+        self.assertNotIn("Battery  :", term_nb)
+
+        # Degraded battery (<80%) emits WARN
+        d_deg = copy.deepcopy(d_bat)
+        d_deg["battery"]["health_pct"] = 74.2
+        f_deg = cli.evaluate_findings(d_deg, self.deck_hw)
+        self.assertTrue(any(f["area"] == "Battery" and f["severity"] == "WARN" for f in f_deg))
+
+    def test_gamescope_qam_caps_mangohud_fps_limit_and_mangoapp_cpu_traps(self) -> None:
+        vdf_gs = (
+            '"UserLocalConfigStore"\n{\n\t"Gamescope"\n\t{\n'
+            '\t\t"AppTargetFrameRate"\n\t\t{\n\t\t\t"e3b0c44298fc1c14"\t\t"45"\n\t\t\t"disabledhash1234"\t\t"30"\n\t\t}\n'
+            '\t\t"DisableFrameLimit"\n\t\t{\n\t\t\t"e3b0c44298fc1c14"\t\t"0"\n\t\t\t"disabledhash1234"\t\t"1"\n\t\t}\n'
+            '\t\t"RefreshRate"\n\t\t{\n\t\t\t"e3b0c44298fc1c14"\t\t"90"\n\t\t}\n'
+            "\t}\n}\n"
+        )
+        caps = cli.parse_gamescope_vdf_caps(vdf_gs)
+        self.assertEqual(caps, [{"profile_id": "e3b0c44298fc1c14", "target_fps": 45, "refresh_hz": 90}])
+        # MangoHud comma-separated toggle slots: ONLY the first slot of the effective (last) line is active at launch
+        self.assertEqual(cli.parse_mangohud_fps_limits("# fps_limit=30\nfps_limit=45,0\n"), [45])
+        self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=0,60,90\n"), [])
+        self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=45\nfps_limit=0,60,90\n"), [])
+        self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=0\nfps_limit=45,90\n"), [45])
+
+        # Verify active vs unreferenced saved MangoHud config classification + findings severity
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mh_dir = Path(tmpdir) / ".config" / "MangoHud"
+            mh_dir.mkdir(parents=True)
+            (mh_dir / "MangoHud.conf").write_text("fps_limit=45,0\n", encoding="utf-8")
+            (mh_dir / "cp2077.conf").write_text("fps_limit=60\n", encoding="utf-8")
+            (mh_dir / "old-game.conf").write_text("fps_limit=40\n", encoding="utf-8")
+            (mh_dir / "uncapped.conf").write_text("fps_limit=0,60,90\n", encoding="utf-8")
+
+            refs = [
+                (p, "Cyberpunk 2077 (1091500)")
+                for p in cli.extract_mangohud_configfiles_from_lo(
+                    'MANGOHUD_CONFIGFILE="~/.config/MangoHud/cp2077.conf" %command%'
+                )
+            ]
+            scanned = cli.scan_mangohud_configs(tmpdir, refs)
+            by_path = {entry["path"]: entry for entry in scanned}
+            self.assertEqual(set(by_path), {
+                "~/.config/MangoHud/MangoHud.conf",
+                "~/.config/MangoHud/cp2077.conf",
+                "~/.config/MangoHud/old-game.conf",
+            })
+            self.assertEqual(by_path["~/.config/MangoHud/MangoHud.conf"]["scope"], "active")
+            self.assertTrue(by_path["~/.config/MangoHud/MangoHud.conf"]["is_global"])
+            self.assertEqual(by_path["~/.config/MangoHud/cp2077.conf"]["scope"], "active")
+            self.assertFalse(by_path["~/.config/MangoHud/cp2077.conf"]["is_global"])
+            self.assertEqual(by_path["~/.config/MangoHud/cp2077.conf"]["referenced_by"], ["Cyberpunk 2077 (1091500)"])
+            self.assertEqual(by_path["~/.config/MangoHud/old-game.conf"]["scope"], "saved")
+            self.assertEqual(by_path["~/.config/MangoHud/old-game.conf"]["referenced_by"], [])
+
+        d_ov = copy.deepcopy(self.deck_data)
+        d_ov["overlays"] = {
+            "gamescope_caps": caps,
+            "mangohud_fps_limits": scanned,
+            "mangoapp_cpu_pct": 6.8,
+        }
+        f_ov = cli.evaluate_findings(d_ov, self.deck_hw)
+        self.assertTrue(any(f["area"] == "Frame Pacing" and f["severity"] == "WARN" and "45fps" in f["message"] for f in f_ov))
+        # Global MangoHud.conf -> WARN
+        self.assertTrue(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "WARN"
+                and "Global MangoHud config `~/.config/MangoHud/MangoHud.conf`" in f["message"]
+                and "fps_limit=45" in f["message"]
+                for f in f_ov
+            )
+        )
+        # Active MANGOHUD_CONFIGFILE= ref -> WARN naming referencing app
+        self.assertTrue(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "WARN"
+                and "`~/.config/MangoHud/cp2077.conf`" in f["message"]
+                and "Cyberpunk 2077 (1091500)" in f["message"]
+                and "fps_limit=60" in f["message"]
+                for f in f_ov
+            )
+        )
+        # Unreferenced saved ~/.config/MangoHud/old-game.conf -> INFO (never WARN!)
+        self.assertTrue(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "INFO"
+                and "Saved unreferenced MangoHud config `~/.config/MangoHud/old-game.conf`" in f["message"]
+                and "fps_limit=40" in f["message"]
+                for f in f_ov
+            )
+        )
+        self.assertFalse(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "WARN"
+                and "old-game.conf" in f["message"]
+                for f in f_ov
+            )
+        )
+        self.assertTrue(any(f["area"] == "Overlay" and f["severity"] == "WARN" and "mangoapp" in f["message"] for f in f_ov))
+
+    def test_binary_shortcuts_vdf_parser_and_env_after_wrapper_footgun(self) -> None:
+        import struct
+
+        appid = 0x9ABCDEF0
+        expected_rungameid = ((appid & 0xFFFFFFFF) << 32) | 0x02000000
+        payload = (
+            b"\x00shortcuts\x00"
+            b"\x000\x00"
+            b"\x02appid\x00" + struct.pack("<I", appid)
+            + b"\x01AppName\x00Cyberpunk 2077 (Heroic)\x00"
+            + b"\x01Exe\x00\"/usr/bin/flatpak\"\x00"
+            + b"\x01LaunchOptions\x00~/lsfg WINEDLLOVERRIDES=\"dxgi=n,b\" %command% -benchmark\x00"
+            + b"\x00tags\x00\x010\x00favorite\x00\x08"
+            + b"\x08\x08"
+        )
+        shortcuts = cli.parse_binary_shortcuts_vdf(payload)
+        self.assertEqual(len(shortcuts), 1)
+        self.assertEqual(shortcuts[0]["appid"], appid)
+        self.assertEqual(shortcuts[0]["rungameid"], expected_rungameid)
+        self.assertEqual(shortcuts[0]["name"], "Cyberpunk 2077 (Heroic)")
+
+        # Valid env-before-wrapper and explicit `env` (including GNU `env` options with separate operands) must NOT false-positive
+        self.assertIsNone(cli.detect_env_after_wrapper('WINEDLLOVERRIDES="dxgi=n,b" ~/.local/bin/mako-run %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('gamescope -W 1280 -H 800 -- env WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('~/.local/bin/mako-run env -u LD_PRELOAD WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -C /tmp -u FOO BAR=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -iu LD_PRELOAD -uFOO --unset=BAR --chdir /tmp BAZ=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env -- FOO=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env --ignore-signal PIPE FOO=1 %command%'))
+        self.assertIsNone(cli.detect_env_after_wrapper('mako-run env --ignore-signal FOO=1 %command%'))
+        # Lowercase / mixed-case Linux gaming env vars (e.g. mesa_glthread=true, vblank_mode=0) + CLI `--opt=val` flags
+        self.assertIsNone(
+            cli.detect_env_after_wrapper('mako-run env mesa_glthread=true WINEDLLOVERRIDES="dxgi=n,b" %command%')
+        )
+        self.assertIsNone(cli.detect_env_after_wrapper("mesa_glthread=true vblank_mode=0 mako-run %command%"))
+        self.assertIsNone(
+            cli.detect_env_after_wrapper("mako-run flatpak run --env=FOO=1 com.heroicgameslauncher.hgl %command%")
+        )
+        self.assertIsNone(
+            cli.detect_env_after_wrapper("flatpak run --env=FOO=1 com.heroicgameslauncher.hgl %command%")
+        )
+        self.assertEqual(
+            cli.detect_env_after_wrapper("mako-run mesa_glthread=true %command%"),
+            ("mako-run", ["mesa_glthread=..."]),
+        )
+        self.assertIsNotNone(cli.detect_env_after_wrapper('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'))
+        self.assertEqual(
+            cli.detect_env_after_wrapper('mako-run env -u LD_PRELOAD mywrapper BAR=1 %command%'),
+            ("mako-run", ["BAR=..."]),
+        )
+        self.assertEqual(
+            cli.detect_env_after_wrapper('mako-run env -- -subwrapper BAR=1 %command%'),
+            ("mako-run", ["BAR=..."]),
+        )
+
+        d_sc = copy.deepcopy(self.deck_data)
+        d_sc["games"]["shortcuts"] = shortcuts
+        f_sc = cli.evaluate_findings(d_sc, self.deck_hw)
+        lo_findings = [f for f in f_sc if f["area"] == "Launch Options"]
+        self.assertTrue(any(f["severity"] == "ACTION" and "exit 127" in f["message"] for f in lo_findings))
+        self.assertTrue(any(f["severity"] == "WARN" and "leftover benchmark" in f["message"] for f in lo_findings))
+
+    def test_mako_run_freshness_drift_and_optiscaler_hygiene(self) -> None:
+        d = copy.deepcopy(self.deck_data)
+        d["mako"]["mako_run"] = {
+            "present": True,
+            "older_by_sec": 345600.0,  # 4 days older than configuration.py
+            "wrapper_format": "v1",
+            "expected_wrapper_format": "v2",
+        }
+        d["games"]["optiscaler_orphans"] = ["~/Games/Heroic/OptiScaler.ini", "~/Games/Heroic/dxgi.dll"]
+        d["games"]["optiscaler"] = [
+            # Backup path must be ignored completely (even with drifted dx12="dlss")
+            {"path": "~/Games/CP2077/HelixSR-Scaler-backup/OptiScaler.ini", "dx12": "dlss", "dx11": "auto", "fsr_index": "2"},
+            # Active game with verbose logging (LogLevel=2 Info; 0=Trace, 1=Debug, 2=Info) + watermark
+            {
+                "path": "~/Games/CP2077/bin/x64/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "true",
+                "log_level": "2",
+                "watermark": "true",
+            },
+            # Quiet warning/error levels (LogLevel=3 Warning, LogLevel=4 Error) and LogToFile=false must NOT flag verbose logging
+            {
+                "path": "~/Games/RDR2/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "true",
+                "log_level": "3",
+                "watermark": "false",
+            },
+            {
+                "path": "~/Games/Witcher3/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "true",
+                "log_level": "4",
+                "watermark": "false",
+            },
+            {
+                "path": "~/Games/Sekiro/OptiScaler.ini",
+                "dx12": "ffx",
+                "dx11": "auto",
+                "fsr_index": "0",
+                "log_to_file": "false",
+                "log_level": "0",
+                "watermark": "false",
+            },
+        ]
+        # Direct unit checks across OptiScaler LogLevel enum (0=Trace, 1=Debug, 2=Info, 3=Warning, 4=Error, auto)
+        for lvl in ("0", "1", "2", "auto", ""):
+            self.assertTrue(cli.is_optiscaler_verbose_logging("true", lvl), f"Expected verbose for LogLevel={lvl!r}")
+            self.assertFalse(cli.is_optiscaler_verbose_logging("false", lvl), f"Expected quiet when LogToFile=false (lvl={lvl!r})")
+        for quiet_lvl in ("3", "4"):
+            self.assertFalse(cli.is_optiscaler_verbose_logging("true", quiet_lvl), f"Expected quiet for LogLevel={quiet_lvl!r}")
+
+        findings = cli.evaluate_findings(d, self.deck_hw)
+        # HelixSR must still report OK because the drifted entry was inside HelixSR-Scaler-backup!
+        self.assertTrue(any(f["area"] == "HelixSR" and f["severity"] == "OK" for f in findings))
+        # mako-run drift WARN (older timestamp)
+        self.assertTrue(any(f["area"] == "MAKO" and f["severity"] == "WARN" and "newer by 4.0d" in f["message"] for f in findings))
+        # mako-run format drift when mako-run is NEWER than configuration.py (negative older_by_sec) must NOT emit "-12s"
+        d_newer = copy.deepcopy(self.deck_data)
+        d_newer["mako"]["mako_run"] = {
+            "present": True,
+            "older_by_sec": -12.0,
+            "wrapper_format": "v1",
+            "expected_wrapper_format": "v2",
+        }
+        f_newer = cli.evaluate_findings(d_newer, self.deck_hw)
+        mr_msgs = [f["message"] for f in f_newer if f["area"] == "MAKO" and f["severity"] == "WARN" and "mako-run" in f["message"]]
+        self.assertEqual(len(mr_msgs), 1)
+        self.assertIn("wrapper format drifted (`v1` vs expected `v2`)", mr_msgs[0])
+        self.assertNotIn("-12s", mr_msgs[0])
+        # OptiScaler orphan WARN + single concise verbose/watermark WARN (only CP2077 flagged, NOT RDR2/Witcher3/Sekiro)
+        opti_warns = [f for f in findings if f["area"] == "OptiScaler" and f["severity"] == "WARN"]
+        self.assertEqual(len(opti_warns), 2)
+        self.assertTrue(any("Orphaned OptiScaler" in f["message"] for f in opti_warns))
+        dbg_warns = [f for f in opti_warns if "verbose disk logging" in f["message"]]
+        self.assertEqual(len(dbg_warns), 1)
+        self.assertIn("CP2077", dbg_warns[0]["message"])
+        self.assertIn("debug watermark", dbg_warns[0]["message"])
+        self.assertNotIn("RDR2", dbg_warns[0]["message"])
+        self.assertNotIn("Witcher3", dbg_warns[0]["message"])
+        self.assertNotIn("Sekiro", dbg_warns[0]["message"])
+        self.assertIn("LogLevel=3", dbg_warns[0]["fix"])
+        self.assertNotIn("LogLevel=0", dbg_warns[0]["fix"])
+
+        # Also verify evaluate_findings flags LogLevel=0, 1, auto and stays quiet when only LogLevel=3/4 exist
+        for verbose_lvl in ("0", "1", "auto"):
+            d_v = copy.deepcopy(self.deck_data)
+            d_v["games"]["optiscaler"] = [
+                {"path": "~/Games/Test/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "true", "log_level": verbose_lvl, "watermark": "false"}
+            ]
+            f_v = cli.evaluate_findings(d_v, self.deck_hw)
+            self.assertTrue(any(f["area"] == "OptiScaler" and f["severity"] == "WARN" and "verbose disk logging" in f["message"] for f in f_v), verbose_lvl)
+
+        d_q = copy.deepcopy(self.deck_data)
+        d_q["games"]["optiscaler"] = [
+            {"path": "~/Games/Quiet3/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "true", "log_level": "3", "watermark": "false"},
+            {"path": "~/Games/Quiet4/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "true", "log_level": "4", "watermark": "false"},
+            {"path": "~/Games/Off/OptiScaler.ini", "dx12": "ffx", "dx11": "auto", "fsr_index": "0", "log_to_file": "false", "log_level": "0", "watermark": "false"},
+        ]
+        f_q = cli.evaluate_findings(d_q, self.deck_hw)
+        self.assertFalse(any(f["area"] == "OptiScaler" and f["severity"] == "WARN" for f in f_q))
+
+
 if __name__ == "__main__":
     unittest.main()
