@@ -448,12 +448,88 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertIn("Active DRM GPU crash dump", devcd_msgs[0])
         self.assertNotIn("0 kernel AMDGPU/MCE fault", devcd_msgs[0])
 
-        # Clean kernel + 0 coredumps -> OK
+        # Clean kernel (both boots available) + 0 coredumps -> OK across current and previous boot
         d_ok = copy.deepcopy(self.deck_data)
-        d_ok["kernel_faults"] = {"current_boot_count": 0, "previous_boot_count": 0, "devcoredump_present": False}
+        d_ok["kernel_faults"] = {
+            "current_boot_available": True,
+            "previous_boot_available": True,
+            "current_boot_count": 0,
+            "previous_boot_count": 0,
+            "devcoredump_present": False,
+        }
         d_ok["coredumps_7d"] = {"count": 0, "recent_exes": []}
         f_ok = cli.evaluate_findings(d_ok, self.deck_hw)
-        self.assertTrue(any(f["area"] == "GPU/Kernel Stability" and f["severity"] == "OK" for f in f_ok))
+        self.assertTrue(
+            any(
+                f["area"] == "GPU/Kernel Stability"
+                and f["severity"] == "OK"
+                and "across current and previous boot" in f["message"]
+                for f in f_ok
+            )
+        )
+
+        # Only current boot journal available (e.g. volatile journal / first boot, no `-b -1`) -> OK noting previous unavailable
+        d_cur_only = copy.deepcopy(self.deck_data)
+        d_cur_only["kernel_faults"] = {
+            "current_boot_available": True,
+            "previous_boot_available": False,
+            "previous_boot_error": "Specifying boot ID or boot offset has no effect, no persistent journal was found.",
+            "current_boot_count": 0,
+            "previous_boot_count": 0,
+            "devcoredump_present": False,
+        }
+        f_cur_only = cli.evaluate_findings(d_cur_only, self.deck_hw)
+        self.assertTrue(
+            any(
+                f["area"] == "GPU/Kernel Stability"
+                and f["severity"] == "OK"
+                and "current boot (previous boot journal unavailable)" in f["message"]
+                for f in f_cur_only
+            )
+        )
+
+        # Neither boot journal available (permissions / missing journal / timeout) -> INFO instead of unconditional OK
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(0, benign_dmesg, ""),
+            (True, None),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(
+                0,
+                "-- No entries --",
+                "Hint: You are currently not seeing messages from other users and the system.\nNo journal files were opened due to insufficient permissions.",
+            ),
+            (False, "No journal files were opened due to insufficient permissions."),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(1, "", "No journal files were found."),
+            (False, "No journal files were found."),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(0, "-- Logs begin at Sat 2026-12-19 --\n-- No entries --", ""),
+            (False, "-- No entries --"),
+        )
+        self.assertEqual(
+            cli.classify_kernel_journal_probe(-1, "", "", present=False),
+            (False, "journalctl not found"),
+        )
+
+        d_unavail = copy.deepcopy(self.deck_data)
+        d_unavail["kernel_faults"] = {
+            "current_boot_available": False,
+            "current_boot_error": "No journal files were found.",
+            "previous_boot_available": False,
+            "previous_boot_error": "No journal files were found.",
+            "current_boot_count": 0,
+            "previous_boot_count": 0,
+            "devcoredump_present": False,
+        }
+        f_unavail = cli.evaluate_findings(d_unavail, self.deck_hw)
+        stab_unavail = [f for f in f_unavail if f["area"] == "GPU/Kernel Stability"]
+        self.assertEqual(len(stab_unavail), 1)
+        self.assertEqual(stab_unavail[0]["severity"], "INFO")
+        self.assertIn("Kernel journal probe unavailable", stab_unavail[0]["message"])
+        self.assertIn("No journal files were found.", stab_unavail[0]["message"])
 
     def test_battery_health_rendering_desktop_skip_and_degraded_warn(self) -> None:
         d_bat = copy.deepcopy(self.deck_data)
@@ -501,15 +577,86 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=45\nfps_limit=0,60,90\n"), [])
         self.assertEqual(cli.parse_mangohud_fps_limits("fps_limit=0\nfps_limit=45,90\n"), [45])
 
+        # Verify active vs unreferenced saved MangoHud config classification + findings severity
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mh_dir = Path(tmpdir) / ".config" / "MangoHud"
+            mh_dir.mkdir(parents=True)
+            (mh_dir / "MangoHud.conf").write_text("fps_limit=45,0\n", encoding="utf-8")
+            (mh_dir / "cp2077.conf").write_text("fps_limit=60\n", encoding="utf-8")
+            (mh_dir / "old-game.conf").write_text("fps_limit=40\n", encoding="utf-8")
+            (mh_dir / "uncapped.conf").write_text("fps_limit=0,60,90\n", encoding="utf-8")
+
+            refs = [
+                (p, "Cyberpunk 2077 (1091500)")
+                for p in cli.extract_mangohud_configfiles_from_lo(
+                    'MANGOHUD_CONFIGFILE="~/.config/MangoHud/cp2077.conf" %command%'
+                )
+            ]
+            scanned = cli.scan_mangohud_configs(tmpdir, refs)
+            by_path = {entry["path"]: entry for entry in scanned}
+            self.assertEqual(set(by_path), {
+                "~/.config/MangoHud/MangoHud.conf",
+                "~/.config/MangoHud/cp2077.conf",
+                "~/.config/MangoHud/old-game.conf",
+            })
+            self.assertEqual(by_path["~/.config/MangoHud/MangoHud.conf"]["scope"], "active")
+            self.assertTrue(by_path["~/.config/MangoHud/MangoHud.conf"]["is_global"])
+            self.assertEqual(by_path["~/.config/MangoHud/cp2077.conf"]["scope"], "active")
+            self.assertFalse(by_path["~/.config/MangoHud/cp2077.conf"]["is_global"])
+            self.assertEqual(by_path["~/.config/MangoHud/cp2077.conf"]["referenced_by"], ["Cyberpunk 2077 (1091500)"])
+            self.assertEqual(by_path["~/.config/MangoHud/old-game.conf"]["scope"], "saved")
+            self.assertEqual(by_path["~/.config/MangoHud/old-game.conf"]["referenced_by"], [])
+
         d_ov = copy.deepcopy(self.deck_data)
         d_ov["overlays"] = {
             "gamescope_caps": caps,
-            "mangohud_fps_limits": [{"path": "~/.config/MangoHud/MangoHud.conf", "limits": [45]}],
+            "mangohud_fps_limits": scanned,
             "mangoapp_cpu_pct": 6.8,
         }
         f_ov = cli.evaluate_findings(d_ov, self.deck_hw)
         self.assertTrue(any(f["area"] == "Frame Pacing" and f["severity"] == "WARN" and "45fps" in f["message"] for f in f_ov))
-        self.assertTrue(any(f["area"] == "Overlay" and f["severity"] == "WARN" and "fps_limit=45" in f["message"] for f in f_ov))
+        # Global MangoHud.conf -> WARN
+        self.assertTrue(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "WARN"
+                and "Global MangoHud config `~/.config/MangoHud/MangoHud.conf`" in f["message"]
+                and "fps_limit=45" in f["message"]
+                for f in f_ov
+            )
+        )
+        # Active MANGOHUD_CONFIGFILE= ref -> WARN naming referencing app
+        self.assertTrue(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "WARN"
+                and "`~/.config/MangoHud/cp2077.conf`" in f["message"]
+                and "Cyberpunk 2077 (1091500)" in f["message"]
+                and "fps_limit=60" in f["message"]
+                for f in f_ov
+            )
+        )
+        # Unreferenced saved ~/.config/MangoHud/old-game.conf -> INFO (never WARN!)
+        self.assertTrue(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "INFO"
+                and "Saved unreferenced MangoHud config `~/.config/MangoHud/old-game.conf`" in f["message"]
+                and "fps_limit=40" in f["message"]
+                for f in f_ov
+            )
+        )
+        self.assertFalse(
+            any(
+                f["area"] == "Overlay"
+                and f["severity"] == "WARN"
+                and "old-game.conf" in f["message"]
+                for f in f_ov
+            )
+        )
         self.assertTrue(any(f["area"] == "Overlay" and f["severity"] == "WARN" and "mangoapp" in f["message"] for f in f_ov))
 
     def test_binary_shortcuts_vdf_parser_and_env_after_wrapper_footgun(self) -> None:

@@ -385,6 +385,33 @@ def parse_mako_conf(conf_path):
         })
     return profiles
 
+def classify_kernel_journal_probe(rc, out, err, present=True):
+    if not present:
+        return False, "journalctl not found"
+    out_s = (out or "").strip()
+    err_s = (err or "").strip()
+    err_lines = [ln.strip() for ln in err_s.splitlines() if ln.strip()]
+    non_hint = [ln for ln in err_lines if not ln.lower().startswith(("hint:", "users in group"))]
+    err_summary = (non_hint[0] if non_hint else (err_lines[0] if err_lines else ""))[:160]
+    unavail_err_re = re.compile(
+        r"no journal files were (?:found|opened)|insufficient permissions|permission denied|access denied|no persistent journal|not available|no such boot|failed to|timed? ?out",
+        re.I,
+    )
+    if rc != 0:
+        reason = err_summary or (out_s.splitlines()[0].strip()[:160] if out_s else f"journalctl exited with status {rc}")
+        return False, reason
+    if err_s and unavail_err_re.search(err_s):
+        return False, err_summary or "kernel journal unavailable"
+    content_lines = [
+        ln.strip()
+        for ln in out_s.splitlines()
+        if ln.strip() and not (ln.strip().startswith("-- ") and ln.strip().endswith(" --"))
+    ]
+    if not content_lines:
+        reason = err_summary or (out_s.splitlines()[-1].strip()[:160] if out_s else "empty kernel journal output")
+        return False, reason
+    return True, None
+
 def filter_kernel_fault_lines(log_text):
     if not log_text:
         return []
@@ -657,7 +684,92 @@ def extract_mangohud_configfiles_from_lo(lo):
             p = tok.split("=", 1)[1].strip().strip('"').strip("'")
             if p:
                 paths.append(p)
+        elif tok.startswith("--env=MANGOHUD_CONFIGFILE="):
+            p = tok.split("MANGOHUD_CONFIGFILE=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
     return paths
+
+def scan_mangohud_configs(home_dir, cfg_refs, xdg_config_home=None):
+    home_p = Path(home_dir)
+    home_s = str(home_p)
+    cfg_base = Path(xdg_config_home) if xdg_config_home else (home_p / ".config")
+    mh_dir = cfg_base / "MangoHud"
+    global_conf_abs = os.path.abspath(str(mh_dir / "MangoHud.conf"))
+
+    def expand_cfg_path(raw_p):
+        s = str(raw_p).strip().strip('"').strip("'")
+        if s == "~":
+            s = home_s
+        elif s.startswith("~/") or s.startswith("~\\"):
+            s = os.path.join(home_s, s[2:])
+        s = s.replace("$HOME", home_s).replace("${HOME}", home_s)
+        s = os.path.expanduser(s)
+        return os.path.abspath(s)
+
+    refs_by_path = {}
+    ref_candidates = []
+    for item in (cfg_refs or []):
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            raw_p, app_label = item[0], item[1]
+        else:
+            raw_p, app_label = item, "LaunchOptions"
+        if not raw_p:
+            continue
+        abs_p = expand_cfg_path(raw_p)
+        real_p = os.path.realpath(abs_p)
+        if abs_p not in ref_candidates:
+            ref_candidates.append(abs_p)
+        for key_p in (abs_p, real_p):
+            bucket = refs_by_path.setdefault(key_p, [])
+            if app_label and app_label not in bucket:
+                bucket.append(str(app_label))
+
+    candidates = []
+    seen_files = set()
+    raw_cands = [global_conf_abs] + list(sorted(glob.glob(str(mh_dir / "*.conf")))) + ref_candidates
+    for cand in raw_cands:
+        abs_c = os.path.abspath(cand)
+        if not os.path.isfile(abs_c):
+            continue
+        real_c = os.path.realpath(abs_c)
+        if real_c in seen_files:
+            continue
+        seen_files.add(real_c)
+        candidates.append((abs_c, real_c))
+
+    results = []
+    for abs_c, real_c in candidates:
+        try:
+            with open(abs_c, "rb") as fh:
+                txt = fh.read(262144).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lims = parse_mangohud_fps_limits(txt)
+        if not lims:
+            continue
+        is_global = (abs_c == global_conf_abs) or (
+            os.path.isfile(global_conf_abs) and real_c == os.path.realpath(global_conf_abs)
+        )
+        refs = []
+        for key_p in (abs_c, real_c):
+            for lbl in refs_by_path.get(key_p, []):
+                if lbl not in refs:
+                    refs.append(lbl)
+        scope = "active" if (is_global or bool(refs)) else "saved"
+        disp = abs_c
+        norm_abs = abs_c.replace("\\", "/")
+        norm_home = home_s.replace("\\", "/").rstrip("/")
+        if norm_abs.startswith(norm_home + "/"):
+            disp = "~/" + norm_abs[len(norm_home) + 1 :]
+        results.append({
+            "path": disp,
+            "limits": lims,
+            "scope": scope,
+            "is_global": is_global,
+            "referenced_by": refs,
+        })
+    return results
 
 os_rel = {}
 for line in (read_text("/etc/os-release") or "").splitlines():
@@ -887,11 +999,22 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
                     k, v = m2.group(1), m2.group(2)
                     if k == "LaunchOptions":
                         unesc_lo = v.replace('\\"', '"').replace("\\\\", "\\")
+                        app_id = None
+                        for idx_s, sk in enumerate(stack):
+                            if sk and sk.lower() == "apps" and idx_s + 1 < len(stack) and stack[idx_s + 1]:
+                                app_id = stack[idx_s + 1]
+                        if not app_id and stack and stack[-1]:
+                            app_id = stack[-1]
+                        if app_id and app_id in steam_games:
+                            steam_games[app_id]["launch_options"] = unesc_lo
+                            app_lbl = f"{steam_games[app_id]['name']} ({app_id})"
+                        elif app_id:
+                            app_lbl = f"AppID {app_id}"
+                        else:
+                            app_lbl = "Steam LaunchOptions"
                         for mcp in extract_mangohud_configfiles_from_lo(unesc_lo):
-                            if mcp not in mangohud_cfg_refs:
-                                mangohud_cfg_refs.append(mcp)
-                        if stack and stack[-1] in steam_games:
-                            steam_games[stack[-1]]["launch_options"] = unesc_lo
+                            if (mcp, app_lbl) not in mangohud_cfg_refs:
+                                mangohud_cfg_refs.append((mcp, app_lbl))
                 else:
                     m1 = re.match(r'^"([^"]+)"$', s)
                     if m1:
@@ -910,26 +1033,10 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
                 continue
             seen_shortcuts.add(sc_key)
             shortcuts_list.append(sc)
+            sc_lbl = f"{sc.get('name') or sc.get('appid') or 'Shortcut'} (shortcut)"
             for mcp in extract_mangohud_configfiles_from_lo(sc.get("launch_options") or ""):
-                if mcp not in mangohud_cfg_refs:
-                    mangohud_cfg_refs.append(mcp)
-
-    mangohud_fps_limits = []
-    mh_candidates = list(sorted(glob.glob(str(HOME / ".config/MangoHud/*.conf"))))
-    for ref_p in mangohud_cfg_refs:
-        exp_p = os.path.expanduser(ref_p.replace("$HOME", str(HOME)))
-        if exp_p not in mh_candidates:
-            mh_candidates.append(exp_p)
-    for mhp in mh_candidates:
-        mhtxt = read_text(mhp)
-        if not mhtxt:
-            continue
-        lims = parse_mangohud_fps_limits(mhtxt)
-        if lims:
-            mangohud_fps_limits.append({
-                "path": mhp.replace(str(HOME) + "/", "~/"),
-                "limits": lims,
-            })
+                if (mcp, sc_lbl) not in mangohud_cfg_refs:
+                    mangohud_cfg_refs.append((mcp, sc_lbl))
 
     battery_info = read_battery_sysfs()
     devcoredump_paths = sorted(glob.glob("/sys/class/drm/card*/device/devcoredump/data"))
@@ -983,15 +1090,23 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         j = read_json(cfg_path) or {}
         for k, v in j.items():
             if isinstance(v, dict) and "wineVersion" in v:
+                h_exe = os.path.basename(v.get("targetExe") or v.get("winePrefix") or k)
                 heroic_games.append({
                     "id": k,
-                    "exe": os.path.basename(v.get("targetExe") or v.get("winePrefix") or k),
+                    "exe": h_exe,
                     "proton": (v.get("wineVersion") or {}).get("name"),
                     "wrappers": [w.get("exe") for w in (v.get("wrapperOptions") or []) if isinstance(w, dict)],
                     "verbose_logs": bool(v.get("verboseLogs")),
                     "gamemode": bool(v.get("useGameMode")),
                     "launcher_args": v.get("launcherArgs") or "",
                 })
+                for env_opt in (v.get("enviromentOptions") or v.get("environmentOptions") or []):
+                    if isinstance(env_opt, dict) and env_opt.get("key") == "MANGOHUD_CONFIGFILE" and env_opt.get("value"):
+                        ref_pair = (str(env_opt["value"]), f"{h_exe} (Heroic)")
+                        if ref_pair not in mangohud_cfg_refs:
+                            mangohud_cfg_refs.append(ref_pair)
+
+    mangohud_fps_limits = scan_mangohud_configs(HOME, mangohud_cfg_refs, os.environ.get("XDG_CONFIG_HOME"))
 
     game_checks = []
     def find_compat_file(appid, rel_path):
@@ -1084,8 +1199,8 @@ _, cpu_boost, _ = probe_res("boost")
 _, decky_active, _ = probe_res("decky")
 _, fp_all, _ = probe_res("flatpak")
 _, opti_out, _ = probe_res("opti_find")
-_, jb0_out, _ = probe_res("journal_b0")
-_, jb1_out, _ = probe_res("journal_b1")
+jb0_rc, jb0_out, jb0_err = probe_res("journal_b0")
+jb1_rc, jb1_out, jb1_err = probe_res("journal_b1")
 cd_rc, cd_out, cd_err = probe_res("coredump")
 if "coredump" in probes and cd_rc != 0 and ("unrecognized option" in cd_err.lower() or "unknown option" in cd_err.lower()):
     _, cd_out, _ = run(["coredumpctl", "list", "--no-pager", "--since", "-7d"], timeout=5)
@@ -1099,6 +1214,8 @@ for pln in ps_out.splitlines():
         except ValueError:
             pass
 
+jb0_avail, jb0_err_reason = classify_kernel_journal_probe(jb0_rc, jb0_out, jb0_err, present=("journal_b0" in probes))
+jb1_avail, jb1_err_reason = classify_kernel_journal_probe(jb1_rc, jb1_out, jb1_err, present=("journal_b1" in probes))
 cur_boot_faults = filter_kernel_fault_lines(jb0_out)
 prev_boot_faults = filter_kernel_fault_lines(jb1_out)
 coredumps_7d = parse_coredumpctl_output(cd_out)
@@ -1276,8 +1393,12 @@ for ini_path in sorted(l.strip() for l in opti_out.splitlines() if l.strip()):
 
 data["battery"] = battery_info
 data["kernel_faults"] = {
+    "current_boot_available": jb0_avail,
+    "current_boot_error": jb0_err_reason,
     "current_boot_count": len(cur_boot_faults),
     "current_boot_samples": cur_boot_faults[:5],
+    "previous_boot_available": jb1_avail,
+    "previous_boot_error": jb1_err_reason,
     "previous_boot_count": len(prev_boot_faults),
     "previous_boot_samples": prev_boot_faults[:5],
     "devcoredump_present": bool(devcoredump_paths),
@@ -1337,6 +1458,43 @@ def _proton_major(name: str) -> int | None:
 
 _KNOWN_LAUNCH_WRAPPERS = {"lsfg", "mako-run", "mangohud", "gamescope", "gamemoderun"}
 _ENV_ASSIGN_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=")
+
+
+def classify_kernel_journal_probe(
+    rc: int,
+    out: str,
+    err: str,
+    present: bool = True,
+) -> tuple[bool, str | None]:
+    """
+    Determine whether a `journalctl -k -b <boot>` probe actually read kernel journal entries.
+    Returns `(available, error_reason)`.
+    """
+    if not present:
+        return False, "journalctl not found"
+    out_s = (out or "").strip()
+    err_s = (err or "").strip()
+    err_lines = [ln.strip() for ln in err_s.splitlines() if ln.strip()]
+    non_hint = [ln for ln in err_lines if not ln.lower().startswith(("hint:", "users in group"))]
+    err_summary = (non_hint[0] if non_hint else (err_lines[0] if err_lines else ""))[:160]
+    unavail_err_re = re.compile(
+        r"no journal files were (?:found|opened)|insufficient permissions|permission denied|access denied|no persistent journal|not available|no such boot|failed to|timed? ?out",
+        re.I,
+    )
+    if rc != 0:
+        reason = err_summary or (out_s.splitlines()[0].strip()[:160] if out_s else f"journalctl exited with status {rc}")
+        return False, reason
+    if err_s and unavail_err_re.search(err_s):
+        return False, err_summary or "kernel journal unavailable"
+    content_lines = [
+        ln.strip()
+        for ln in out_s.splitlines()
+        if ln.strip() and not (ln.strip().startswith("-- ") and ln.strip().endswith(" --"))
+    ]
+    if not content_lines:
+        reason = err_summary or (out_s.splitlines()[-1].strip()[:160] if out_s else "empty kernel journal output")
+        return False, reason
+    return True, None
 
 
 def filter_kernel_fault_lines(log_text: str) -> list[str]:
@@ -1577,6 +1735,118 @@ def parse_mangohud_fps_limits(text: str) -> list[int]:
     return []
 
 
+def extract_mangohud_configfiles_from_lo(lo: str) -> list[str]:
+    """Extract `MANGOHUD_CONFIGFILE=<path>` (and Flatpak `--env=MANGOHUD_CONFIGFILE=<path>`) values from LaunchOptions."""
+    if not lo or "MANGOHUD_CONFIGFILE=" not in lo:
+        return []
+    try:
+        toks = shlex.split(lo, posix=True)
+    except ValueError:
+        toks = lo.split()
+    paths: list[str] = []
+    for tok in toks:
+        if tok.startswith("MANGOHUD_CONFIGFILE="):
+            p = tok.split("=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
+        elif tok.startswith("--env=MANGOHUD_CONFIGFILE="):
+            p = tok.split("MANGOHUD_CONFIGFILE=", 1)[1].strip().strip('"').strip("'")
+            if p:
+                paths.append(p)
+    return paths
+
+
+def scan_mangohud_configs(
+    home_dir: str | Path,
+    cfg_refs: list[tuple[str, str] | str] | None,
+    xdg_config_home: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Discover MangoHud config files containing an active positive launch `fps_limit`,
+    tagging each entry with `scope` (`"active"` if global `MangoHud.conf` or referenced
+    via `MANGOHUD_CONFIGFILE=`, else `"saved"` for unreferenced `*.conf` presets).
+    """
+    home_p = Path(home_dir)
+    home_s = str(home_p)
+    cfg_base = Path(xdg_config_home) if xdg_config_home else (home_p / ".config")
+    mh_dir = cfg_base / "MangoHud"
+    global_conf_abs = os.path.abspath(str(mh_dir / "MangoHud.conf"))
+
+    def expand_cfg_path(raw_p: str) -> str:
+        s = str(raw_p).strip().strip('"').strip("'")
+        if s == "~":
+            s = home_s
+        elif s.startswith("~/") or s.startswith("~\\"):
+            s = os.path.join(home_s, s[2:])
+        s = s.replace("$HOME", home_s).replace("${HOME}", home_s)
+        s = os.path.expanduser(s)
+        return os.path.abspath(s)
+
+    refs_by_path: dict[str, list[str]] = {}
+    ref_candidates: list[str] = []
+    for item in (cfg_refs or []):
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            raw_p, app_label = item[0], item[1]
+        else:
+            raw_p, app_label = str(item), "LaunchOptions"
+        if not raw_p:
+            continue
+        abs_p = expand_cfg_path(str(raw_p))
+        real_p = os.path.realpath(abs_p)
+        if abs_p not in ref_candidates:
+            ref_candidates.append(abs_p)
+        for key_p in (abs_p, real_p):
+            bucket = refs_by_path.setdefault(key_p, [])
+            if app_label and str(app_label) not in bucket:
+                bucket.append(str(app_label))
+
+    candidates: list[tuple[str, str]] = []
+    seen_files: set[str] = set()
+    raw_cands = [global_conf_abs] + list(sorted(glob.glob(str(mh_dir / "*.conf")))) + ref_candidates
+    for cand in raw_cands:
+        abs_c = os.path.abspath(cand)
+        if not os.path.isfile(abs_c):
+            continue
+        real_c = os.path.realpath(abs_c)
+        if real_c in seen_files:
+            continue
+        seen_files.add(real_c)
+        candidates.append((abs_c, real_c))
+
+    results: list[dict[str, Any]] = []
+    for abs_c, real_c in candidates:
+        try:
+            with open(abs_c, "rb") as fh:
+                txt = fh.read(262144).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        lims = parse_mangohud_fps_limits(txt)
+        if not lims:
+            continue
+        is_global = (abs_c == global_conf_abs) or (
+            os.path.isfile(global_conf_abs) and real_c == os.path.realpath(global_conf_abs)
+        )
+        refs: list[str] = []
+        for key_p in (abs_c, real_c):
+            for lbl in refs_by_path.get(key_p, []):
+                if lbl not in refs:
+                    refs.append(lbl)
+        scope = "active" if (is_global or bool(refs)) else "saved"
+        disp = abs_c
+        norm_abs = abs_c.replace("\\", "/")
+        norm_home = home_s.replace("\\", "/").rstrip("/")
+        if norm_abs.startswith(norm_home + "/"):
+            disp = "~/" + norm_abs[len(norm_home) + 1 :]
+        results.append({
+            "path": disp,
+            "limits": lims,
+            "scope": scope,
+            "is_global": is_global,
+            "referenced_by": refs,
+        })
+    return results
+
+
 def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | None:
     """
     Detect `VAR=val` environment assignments placed AFTER a wrapper executable
@@ -1730,13 +2000,14 @@ def evaluate_findings(
             )
 
     # Kernel AMDGPU faults, MCE / undervolt crash audit & coredumps
-    if "kernel_faults" in data or "coredumps_7d" in data:
+    if "kernel_faults" in data:
         kf = data.get("kernel_faults") or {}
-        cd = data.get("coredumps_7d") or {}
         cur_cnt = int(kf.get("current_boot_count") or 0)
         prev_cnt = int(kf.get("previous_boot_count") or 0)
         has_devcd = bool(kf.get("devcoredump_present"))
-        cd_cnt = int(cd.get("count") or 0)
+        cur_avail = bool(kf.get("current_boot_available", True))
+        prev_avail = bool(kf.get("previous_boot_available", True))
+        cur_err = str(kf.get("current_boot_error") or "").strip()
 
         if cur_cnt > 0:
             sample = (kf.get("current_boot_samples") or [""])[0]
@@ -1763,10 +2034,31 @@ def evaluate_findings(
                 f"Previous boot (`-b -1`) logged {prev_cnt} kernel AMDGPU/MCE fault(s){detail}.",
                 "Monitor stability; reduce CPU/GPU undervolt if sudden reboots or freezes recur.",
             )
+        elif cur_avail and prev_avail:
+            add(
+                "OK",
+                "GPU/Kernel Stability",
+                "Zero kernel AMDGPU faults, ring resets, or MCE hardware errors across current and previous boot.",
+            )
+        elif cur_avail:
+            add(
+                "OK",
+                "GPU/Kernel Stability",
+                "Zero kernel AMDGPU faults, ring resets, or MCE hardware errors on current boot (previous boot journal unavailable).",
+            )
         else:
-            add("OK", "GPU/Kernel Stability", "Zero kernel AMDGPU faults, ring resets, or MCE hardware errors across current and previous boot.")
+            reason_note = f" ({cur_err})" if cur_err else ""
+            add(
+                "INFO",
+                "GPU/Kernel Stability",
+                f"Kernel journal probe unavailable{reason_note}; could not verify boot-wide AMDGPU/MCE history (no active DRM devcoredump detected).",
+            )
 
-        if cd_cnt > 0 and cur_cnt == 0 and not has_devcd:
+    if "coredumps_7d" in data:
+        kf_cd = data.get("kernel_faults") or {}
+        cd = data.get("coredumps_7d") or {}
+        cd_cnt = int(cd.get("count") or 0)
+        if cd_cnt > 0 and int(kf_cd.get("current_boot_count") or 0) == 0 and not bool(kf_cd.get("devcoredump_present")):
             exes = ", ".join(cd.get("recent_exes") or []) or "unknown"
             add("INFO", "Crash Dumps", f"{cd_cnt} user-space coredump(s) in the last 7 days (recent: {exes}).")
 
@@ -1932,13 +2224,40 @@ def evaluate_findings(
 
     for mhf in overlays.get("mangohud_fps_limits") or []:
         low_lims = [lim for lim in (mhf.get("limits") or []) if 0 < int(lim) < hw.default_refresh_hz]
-        if low_lims:
-            lim_str = ",".join(str(x) for x in low_lims)
+        if not low_lims:
+            continue
+        lim_str = ",".join(str(x) for x in low_lims)
+        mhp = mhf.get("path") or "MangoHud.conf"
+        norm_mhp = str(mhp).replace("\\", "/")
+        refs = [str(r) for r in (mhf.get("referenced_by") or []) if r]
+        if "is_global" in mhf:
+            is_glob = bool(mhf.get("is_global"))
+        else:
+            is_glob = norm_mhp == "~/.config/MangoHud/MangoHud.conf" or norm_mhp.endswith("/.config/MangoHud/MangoHud.conf")
+        scope = mhf.get("scope")
+        if scope not in ("active", "saved"):
+            scope = "active" if (is_glob or refs) else "saved"
+        if scope == "active":
+            refs_preview = ", ".join(refs[:3]) + (f" (+{len(refs) - 3} more)" if len(refs) > 3 else "")
+            if is_glob and refs_preview:
+                who = f"Global MangoHud config `{mhp}` (referenced by {refs_preview})"
+            elif is_glob:
+                who = f"Global MangoHud config `{mhp}`"
+            elif refs_preview:
+                who = f"Active MangoHud config `{mhp}` (referenced by {refs_preview})"
+            else:
+                who = f"Active MangoHud config `{mhp}`"
             add(
                 "WARN",
                 "Overlay",
-                f"MangoHud config `{mhf.get('path')}` enforces `fps_limit={lim_str}` (below {hw.default_refresh_hz} Hz).",
-                f"Set `fps_limit=0` in `{mhf.get('path')}` so MangoHud does not throttle frame pacing.",
+                f"{who} enforces `fps_limit={lim_str}` (below {hw.default_refresh_hz} Hz).",
+                f"Set `fps_limit=0` in `{mhp}` so MangoHud does not throttle frame pacing.",
+            )
+        else:
+            add(
+                "INFO",
+                "Overlay",
+                f"Saved unreferenced MangoHud config `{mhp}` has `fps_limit={lim_str}` (below {hw.default_refresh_hz} Hz; not global and not referenced via `MANGOHUD_CONFIGFILE`).",
             )
 
     mangoapp_cpu = overlays.get("mangoapp_cpu_pct")
