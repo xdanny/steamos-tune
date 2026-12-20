@@ -192,11 +192,15 @@ ssh -t deck 'curl -L https://github.com/SteamDeckHomebrew/decky-installer/releas
    mkdir -p ~/.local/share/Steam/compatibilitytools.d
    tar -xf GE-Proton11-*.tar.gz -C ~/.local/share/Steam/compatibilitytools.d/
    ```
-2. For **Heroic Flatpak**, **copy** (do **not** symlink - Flatpak's sandbox cannot follow symlinks outside its mounts!):
+2. For **Heroic Flatpak**, **copy** the single newest build cleanly into a fresh `GE-Proton-latest` directory (do **not** symlink - Flatpak's sandbox cannot follow symlinks outside its mounts, and do not `cp` directly onto an existing directory or it will nest inside it):
    ```bash
-   mkdir -p ~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton
-   cp -aL ~/.local/share/Steam/compatibilitytools.d/GE-Proton11-* \
-          ~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton/GE-Proton-latest
+   HEROIC_PROTON=~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton
+   LATEST=$(ls -1d ~/.local/share/Steam/compatibilitytools.d/GE-Proton11-* | sort -V | tail -n 1)
+   mkdir -p "$HEROIC_PROTON"
+   rm -rf "$HEROIC_PROTON/GE-Proton-latest.new"
+   cp -aL "$LATEST" "$HEROIC_PROTON/GE-Proton-latest.new"
+   rm -rf "$HEROIC_PROTON/GE-Proton-latest"
+   mv "$HEROIC_PROTON/GE-Proton-latest.new" "$HEROIC_PROTON/GE-Proton-latest"
    ```
 3. In Steam (**Settings -> Compatibility**), set the default Proton to your installed `GE-Proton11-*`.
 
@@ -376,7 +380,8 @@ ssh deck '
          ~/.local/share/Steam/compatibilitytools.d/* \
          ~/.local/share/Steam/steamapps/downloading \
          ~/.local/share/Steam/steamapps/temp 2>/dev/null
-  flatpak uninstall --user --unused --noninteractive <<< "n" 2>/dev/null || true
+  # Read-only preview (never pass --noninteractive here, which implies yes!)
+  LC_ALL=C flatpak uninstall --user --unused <<< "n" 2>/dev/null || true
 '
 ```
 
