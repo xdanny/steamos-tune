@@ -45,6 +45,7 @@ Verified A/B in Game Mode on a **15 W Steam Deck OLED (`RADV VANGOGH`, `1280x800
 | `steamos-tune optimize <host>` | Tailor MAKO `conf.toml` profiles, Heroic configs, OptiScaler logs, and all supported AAA game configs to `--preset <performance\|balanced\|quality\|battery>` (optionally filtered via `--game`) | Backup-first (`--dry-run` & `--rollback`) |
 | `steamos-tune live <host>` | Live Gaming/Desktop Mode telemetry HUD: Gamescope Hz/cap/HDR, active `/dev/ntsync` fd & `/proc/<pid>/maps` MAKO/FSR4 proof, Flatpak `NSpid` MAKO state, APU clocks/power, `mangoapp` CPU hog detection, Decky/CEF health & bottleneck verdict | **100% read-only** (`--sample N`) |
 | `steamos-tune update <host>` | Incrementally update GE-Proton, MAKO 3-layer + shaders, HelixSR Manager, `OptiScaler.ini` drift, VM sysctl, and Flatpaks (skips `sudo` if no root changes needed) | Backup-first (`--dry-run` & `--no-root`) |
+| `steamos-tune clean <host>` | Safe user-space storage & bloat cleaner (`trash`, unused `protons`, unused user `flatpak` runtimes, orphaned Steam `caches`, `~/Games/Heroic/` root `orphans`) -- never touches `compatdata/` save games | **Dry-run by default** (`--apply` required) |
 | `steamos-tune audit <host>` | Fast sub-second health check across hardware, OS/kernel/sysctl, GPU/MCE faults, battery health, hidden FPS caps, MAKO 3-layer, HelixSR, Proton/NTSYNC, Heroic, game configs, and upstream releases | **100% read-only** (shorthand: `steamos-tune <host>`) |
 
 ### Optimization Presets (`--preset`)
@@ -115,7 +116,11 @@ git clone https://github.com/xdanny/steamos-tune.git && cd steamos-tune
 # 3. Launch a game in Game Mode and verify live in-game telemetry
 ./steamos-tune live deck@steamdeck.local --sample 4
 
-# 4. Keep everything up to date or run a sub-second read-only audit anytime
+# 4. Reclaim storage bloat safely (dry-run by default; pass --apply to delete)
+./steamos-tune clean deck@steamdeck.local
+./steamos-tune clean deck@steamdeck.local --apply --only trash,protons,flatpak,caches,orphans
+
+# 5. Keep everything up to date or run a sub-second read-only audit anytime
 ./steamos-tune update deck@steamdeck.local --dry-run
 ./steamos-tune audit deck@steamdeck.local --check-updates --bench-mako
 
@@ -135,6 +140,7 @@ uv tool install .
 .\steamos-tune.ps1 setup deck@steamdeck.local -i C:\path\to\deck_ed25519 --dry-run
 .\steamos-tune.ps1 optimize deck@steamdeck.local -i C:\path\to\deck_ed25519 --preset balanced
 .\steamos-tune.ps1 live deck@steamdeck.local -i C:\path\to\deck_ed25519 --sample 4
+.\steamos-tune.ps1 clean deck@steamdeck.local -i C:\path\to\deck_ed25519
 .\steamos-tune.ps1 audit deck@steamdeck.local -i C:\path\to\deck_ed25519 --check-updates
 ```
 
@@ -173,6 +179,7 @@ Every mutating command (`setup`, `optimize`, `update`) follows strict safety rul
   ```
 - **Minimal, TTY-local `sudo`:** User-space steps run without `sudo`. Root-owned work (Decky plugin install, `/etc/sysctl.d/99-gaming.conf`, `plugin_loader.service` restart) is staged to `~/.local/share/steamos-tune/` and executed via interactive `ssh -t` only when required (or skipped with `--no-root`).
 - **Anti-cheat & Wine safety:** Never injects upscalers into online anti-cheat titles, refuses `user.reg` edits while `wineserver` is active, preserves BOM-less UTF-16LE XML configs (e.g. FromSoftware `GraphicsConfig.xml`), and never traverses Wine `dosdevices/z:` symlinks.
+- **Zero save-data risk in `clean`:** `steamos-tune clean` is **dry-run by default** (requires `--apply` to delete), runs strictly in user-space (no `sudo`), never touches `compatdata/` save-games, protects every Steam/Heroic-referenced Proton plus the newest `GE-Proton` (`GE-Proton-latest`), skips `steamapps/downloading/` while Steam is running, protects `shadercache/` for installed games and `shortcuts.vdf` non-Steam shortcuts, and refuses symlink escapes outside `$HOME`.
 
 ```bash
 # Bootstrap only specific components (comma-separated: decky,mako,helixsr,proton,sysctl)
@@ -180,6 +187,10 @@ Every mutating command (`setup`, `optimize`, `update`) follows strict safety rul
 
 # Optimize specific targets (mako-profiles,games,launch-options,heroic,optiscaler-logs) and games
 ./steamos-tune optimize deck@steamdeck.local --preset quality --only mako-profiles,games --game witcher3,gow
+
+# Inspect or reclaim storage safely (dry-run by default; categories: trash,protons,flatpak,caches,orphans)
+./steamos-tune clean deck@steamdeck.local --json
+./steamos-tune clean deck@steamdeck.local --apply --only trash,protons,caches
 
 # Live in-game telemetry snapshot or JSON output (secrets redacted)
 ./steamos-tune live deck@steamdeck.local --sample 4

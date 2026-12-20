@@ -183,6 +183,18 @@ class TestSubcommandRouting(unittest.TestCase):
         self.assertTrue(u1.dry_run)
         self.assertTrue(u1.no_root)
 
+        # Clean (dry-run by default!)
+        c_def = cli.parse_args(["clean", "deck@192.168.0.228"])
+        self.assertEqual(c_def.command, "clean")
+        self.assertFalse(c_def.apply)
+        self.assertIsNone(c_def.only)
+
+        c_app = cli.parse_args(["clean", "deck@192.168.0.228", "--apply", "--only", "trash,protons,caches", "--json"])
+        self.assertEqual(c_app.command, "clean")
+        self.assertTrue(c_app.apply)
+        self.assertEqual(c_app.only, "trash,protons,caches")
+        self.assertTrue(c_app.as_json)
+
     def test_invalid_only_flag_fails_fast_with_system_exit(self) -> None:
         with mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit) as ctx1:
@@ -200,6 +212,26 @@ class TestSubcommandRouting(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx4:
                 cli.parse_args(["optimize", "deck@host", "--game", " , "])
             self.assertEqual(ctx4.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as ctx5:
+                cli.parse_args(["clean", "deck@host", "--only", "savegames"])
+            self.assertEqual(ctx5.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as ctx6:
+                cli.parse_args(["clean", "deck@host", "--apply", "--dry-run"])
+            self.assertEqual(ctx6.exception.code, 2)
+
+    def test_main_clean_routes_directly_to_run_clean_with_dry_run_default(self) -> None:
+        with (
+            mock.patch.object(cli, "_collect_with_optional_upstream") as m_col,
+            mock.patch.object(cli, "run_clean", return_value=0) as m_clean,
+        ):
+            rc = cli.main(["clean", "deck@192.168.0.228", "--only", "trash,orphans"])
+        self.assertEqual(rc, 0)
+        m_col.assert_not_called()
+        m_clean.assert_called_once()
+        self.assertIs(m_clean.call_args.kwargs["apply"], False)
+        self.assertEqual(m_clean.call_args.kwargs["only"], "trash,orphans")
 
     def test_main_optimize_forwards_preset_and_game_filter(self) -> None:
         fake_data = _healthy_deck_data()
