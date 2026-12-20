@@ -370,6 +370,38 @@ class TestCleanerFilesystemSafety(unittest.TestCase):
             self.assertTrue(p_backed_by_chain.is_dir())
             self.assertTrue(p_newest.is_dir())
 
+    def test_cross_store_same_basename_proton_symlink_protects_steam_backing_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            steam_ct = home / ".local/share/Steam/compatibilitytools.d"
+            heroic_pt = home / ".var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton"
+            steam_newest = steam_ct / "GE-Proton11-19"
+            steam_older_shared = steam_ct / "GE-Proton10-1"
+            steam_unused = steam_ct / "GE-Proton9-20"
+            for d in (steam_newest, steam_older_shared, steam_unused):
+                d.mkdir(parents=True)
+                (d / "proton").write_bytes(b"P" * 1024)
+            heroic_pt.mkdir(parents=True)
+
+            # Heroic's `GE-Proton10-1` shares the EXACT same basename as Steam's `GE-Proton10-1`!
+            heroic_same_name_link = heroic_pt / "GE-Proton10-1"
+            try:
+                heroic_same_name_link.symlink_to(steam_older_shared, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"OS symlink privilege unavailable: {exc}")
+
+            res = cleaner.execute_local_clean(
+                only="protons", apply=True, home_dir=home, steam_running=False, run_flatpak=False
+            )
+            self.assertEqual(res["errors"], [])
+            # Only unreferenced `GE-Proton9-20` is deleted; BOTH Heroic's symlink AND Steam's `GE-Proton10-1` survive!
+            self.assertFalse(steam_unused.exists())
+            self.assertEqual(res["categories"]["protons"]["item_count"], 1)
+            self.assertTrue(os.path.islink(heroic_same_name_link))
+            self.assertTrue(steam_older_shared.is_dir())
+            self.assertTrue((heroic_same_name_link / "proton").is_file())
+            self.assertTrue(steam_newest.is_dir())
+
     def test_existing_empty_unmounted_mountpoint_dir_preserves_offline_library_shadercaches(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

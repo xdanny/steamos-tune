@@ -904,15 +904,21 @@ def execute_local_clean(
         ])
 
         valid_stores: list[tuple[str, Path, list[Path], tuple[int, ...] | None]] = []
-        protected_backing_real: dict[Path, str] = {}
-        protected_backing_hops: dict[Path, str] = {}
+        protected_backing_real: dict[Path, list[tuple[Path, str]]] = {}
+        protected_backing_hops: dict[Path, list[tuple[Path, str]]] = {}
 
         def _record_protected_symlink_targets(alias_entry: Path) -> None:
+            alias_abs = Path(os.path.abspath(str(alias_entry)))
+            alias_disp = _shorten_home(alias_entry, home)
             hops, reals = _resolve_symlink_chain_targets(alias_entry)
             for hp in hops:
-                protected_backing_hops.setdefault(hp, alias_entry.name)
+                lst_h = protected_backing_hops.setdefault(hp, [])
+                if all(sa != alias_abs for sa, _ in lst_h):
+                    lst_h.append((alias_abs, alias_disp))
             for rp in reals:
-                protected_backing_real.setdefault(rp, alias_entry.name)
+                lst_r = protected_backing_real.setdefault(rp, [])
+                if all(sa != alias_abs for sa, _ in lst_r):
+                    lst_r.append((alias_abs, alias_disp))
 
         for store_label, sdir in store_dirs:
             if not os.path.isdir(sdir):
@@ -993,11 +999,12 @@ def execute_local_clean(
                 entry_abs = Path(os.path.abspath(str(entry)))
                 entry_real = entry.resolve(strict=False)
                 reasons = list(direct_reasons_map.get(entry_abs) or [])
-                alias_src = protected_backing_hops.get(entry_abs) or (
-                    protected_backing_real.get(entry_real) if not os.path.islink(entry) else None
-                )
-                if alias_src and alias_src != entry.name:
-                    reasons.append(f"backing target of protected alias `{alias_src}`")
+                alias_candidates: list[tuple[Path, str]] = list(protected_backing_hops.get(entry_abs) or [])
+                if not os.path.islink(entry):
+                    alias_candidates.extend(protected_backing_real.get(entry_real) or [])
+                alias_disp = next((disp for (src_abs, disp) in alias_candidates if src_abs != entry_abs), None)
+                if alias_disp:
+                    reasons.append(f"backing target of protected alias `{alias_disp}`")
 
                 if reasons:
                     protected.append({
