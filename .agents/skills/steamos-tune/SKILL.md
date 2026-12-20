@@ -1,11 +1,11 @@
 ---
 name: steamos-tune
 description: >-
-  End-to-end runbook for bootstrapping, auditing, updating, preset-optimizing, live
+  End-to-end runbook for bootstrapping, auditing, updating, cleaning, preset-optimizing, live
   in-game testing, and A/B benchmarking a Steam Deck (LCD or OLED) or SteamOS/Bazzite
   handheld over SSH. Use whenever the user asks to set up or optimize Steam Deck or
-  SteamOS handheld performance, run steamos-tune audit/setup/optimize/update/live
-  workflows, optimize AAA games to a performance/balanced/quality/battery goal, install
+  SteamOS handheld performance, run steamos-tune audit/setup/optimize/update/live/clean
+  workflows, reclaim Deck storage safely, optimize AAA games to a performance/balanced/quality/battery goal, install
   or troubleshoot Decky Loader plugins (MAKO and HelixSR Manager), configure HLX FSR 4
   Lite / OptiScaler, tune SteamOS kernel/sysctl/Proton/NTSYNC, or remotely launch and
   verify games in Gaming Mode.
@@ -38,6 +38,8 @@ uv run steamos-tune setup <deck@host> -i <key> --set-default-proton             
 uv run steamos-tune optimize <deck@host> -i <key> --preset balanced --dry-run           # preview preset tuning (performance|balanced|quality|battery)
 uv run steamos-tune optimize <deck@host> -i <key> --preset balanced [--game <filter>]   # apply tuning (supports --list-backups / --rollback <id>)
 uv run steamos-tune live <deck@host> -i <key> --sample 4                                # live mid-game HUD (NTSYNC/MAKO/FSR4/clocks/hogs/verdict)
+uv run steamos-tune clean <deck@host> -i <key>                                          # dry-run storage audit (add --apply to reclaim; zero save-data risk)
+uv run steamos-tune clean <deck@host> -i <key> --apply --only trash,protons,flatpak,caches,orphans
 uv run steamos-tune update <deck@host> -i <key> --dry-run                               # preview incremental updates
 
 # Install globally on PATH with uv, or run the POSIX launcher directly
@@ -50,9 +52,11 @@ uv tool install .
 uv run steamos-tune audit <deck@host> -i <key> --check-updates
 .\steamos-tune.ps1 optimize <deck@host> -i <key> --preset balanced --dry-run
 .\steamos-tune.ps1 live <deck@host> -i <key> --sample 4
+.\steamos-tune.ps1 clean <deck@host> -i <key>
 ```
 
-- Useful flags: `--preset {performance,balanced,quality,battery}`, `--game <filter>`, `--sample <0-30>` (on `live`), `--bench-mako`, `--markdown -o report.md`, `--json`, `--known-hosts`, `--no-root`, `--only <components>`, `--remove-conflicts`, `--set-default-proton`, `--rollback <backup-id>`, or env vars `DECK_HOST` / `DECK_KEY` / `DECK_KNOWN_HOSTS`.
+- Useful flags: `--preset {performance,balanced,quality,battery}`, `--game <filter>`, `--sample <0-30>` (on `live`), `--apply` (required to delete on `clean`), `--bench-mako`, `--markdown -o report.md`, `--json`, `--known-hosts`, `--no-root`, `--only <components>`, `--remove-conflicts`, `--set-default-proton`, `--rollback <backup-id>`, or env vars `DECK_HOST` / `DECK_KEY` / `DECK_KNOWN_HOSTS`.
+- **Safe storage cleanup (`clean`):** Dry-run by default (strictly user-space, no `sudo`, never touches `compatdata/` save games). Protects all Steam/Heroic-referenced Protons + newest `GE-Proton` (`GE-Proton-latest`), skips `steamapps/downloading/` while Steam is running, protects `shadercache/` for installed `appmanifest_*.acf` and `shortcuts.vdf` non-Steam AppIDs, and rejects symlink escapes outside `$HOME`.
 - **Exit codes:** `0` = healthy (`OK`/`INFO`/`WARN` only), `1` = at least one `ACTION` item found (not a crash!), `2` = SSH or collector error.
 - Review `ACTION` and `WARN` findings first: wiped `/etc/sysctl.d/` after SteamOS A/B updates, GPU/MCE faults, hidden Gamescope/MangoHud FPS caps, MAKO 3-layer version drift, HelixSR `OptiScaler.ini` resets (`Dx12Upscaler=dlss`), dead `plugin_loader.service`, or leftover `-benchmark` flags.
 

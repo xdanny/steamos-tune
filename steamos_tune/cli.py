@@ -10,6 +10,7 @@ Subcommands:
   - `steamos-tune optimize [host]`: backup-first MAKO profile & per-game config optimizer
   - `steamos-tune update [host]`: incremental stack updater
   - `steamos-tune live [host]`: read-only live telemetry, runtime proof & bottleneck HUD
+  - `steamos-tune clean [host]`: dry-run-first user-space storage & bloat cleaner
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import urllib.request
 from typing import Any
 
 from . import __version__
+from .cleaner import VALID_CLEAN_CATEGORIES, parse_clean_only, run_clean
 from .hardware import HardwareProfile, resolve_hardware_profile
 from .live import DEFAULT_SAMPLE_SEC, parse_sample_seconds, run_live
 from .optimizer import (
@@ -47,7 +49,7 @@ from .optimizer import (
 from .provisioner import parse_setup_only, run_setup
 from .updater import _extract_ge_token, _norm_ver, apply_updates
 
-SUBCOMMANDS = ("audit", "setup", "optimize", "update", "live")
+SUBCOMMANDS = ("audit", "setup", "optimize", "update", "live", "clean")
 
 UPSTREAM_REPOS: dict[str, tuple[str, str]] = {
     "mako": ("eugeniosegala/MAKO", "MAKO"),
@@ -2896,6 +2898,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_live.add_argument("--json", dest="as_json", action="store_true", help="Output live telemetry + verdict as JSON (secrets redacted)")
     p_live.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also honors NO_COLOR)")
 
+    # 6. `clean`
+    p_clean = sub.add_parser(
+        "clean",
+        help="Dry-run-first user-space storage & bloat cleaner (Trash, unused Protons, unused user Flatpaks, orphaned shadercache, Heroic orphans)",
+    )
+    _add_ssh_args(p_clean)
+    clean_mode = p_clean.add_mutually_exclusive_group()
+    clean_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually delete/reclaim the planned items (without --apply, `clean` is strictly read-only dry-run)",
+    )
+    clean_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Explicitly run in read-only dry-run mode (already the default when --apply is omitted)",
+    )
+    p_clean.add_argument(
+        "--only",
+        help=f"Comma-separated subset of categories: {','.join(VALID_CLEAN_CATEGORIES)}",
+    )
+    p_clean.add_argument("--json", dest="as_json", action="store_true", help="Output storage clean plan or report as JSON")
+    p_clean.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors (also honors NO_COLOR)")
+
     args = top.parse_args(raw)
 
     # Eagerly validate `--only` and `-o` / `--out` before opening any SSH connections
@@ -2920,6 +2946,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 parse_optimize_only(args.only)
             args.preset = parse_optimize_preset(args.preset)
             args.game_filter = parse_game_filter(args.game_filter)
+        elif args.command == "clean" and args.only:
+            parse_clean_only(args.only)
     except ValueError as exc:
         top.error(str(exc))
 
@@ -2967,6 +2995,25 @@ def main(argv: list[str] | None = None) -> int:
             as_json=args.as_json,
             no_color=args.no_color,
         )
+
+    # Dry-run-first user-space storage cleaner (single SSH round trip, zero sudo)
+    if cmd == "clean":
+        try:
+            return run_clean(
+                host=args.host,
+                key=args.key,
+                known_hosts=args.known_hosts,
+                port=args.port,
+                timeout=args.timeout,
+                only=args.only,
+                apply=bool(args.apply),
+                batch_mode=args.batch,
+                as_json=args.as_json,
+                no_color=args.no_color,
+            )
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     # Fast single-SSH path for `optimize --list-backups` and `optimize --rollback`
     if cmd == "optimize" and (args.list_backups or args.rollback):
