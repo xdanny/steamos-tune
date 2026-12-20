@@ -328,30 +328,89 @@ def aggregate_cpu_hogs(rows, min_pct=3.0, limit=6):
     return hogs[:limit]
 
 
+def parse_nspids(status_text):
+    """Return list of PIDs (host + nested namespace PIDs) from `/proc/<pid>/status` `NSpid:` line."""
+    for line in (status_text or "").splitlines():
+        if line.startswith("NSpid:"):
+            return [int(x) for x in line.split(":", 1)[1].split() if x.isdigit()]
+    return []
+
+
+def parse_pid_start_ticks(stat_text):
+    """Return field 22 (`starttime` in clock ticks since boot) from `/proc/<pid>/stat`."""
+    if not stat_text:
+        return None
+    rp = stat_text.rfind(")")
+    if rp < 0:
+        return None
+    fields = stat_text[rp + 2:].split()
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def clean_steamosctl_value(line):
+    """Strip leading label from `steamosctl get-*` output (e.g. `CPU Scheduler: lavd` -> `lavd`)."""
+    if not line:
+        return None
+    s = str(line).strip()
+    if ":" in s:
+        _, rhs = s.split(":", 1)
+        rhs = rhs.strip()
+        if rhs:
+            return rhs
+    return s or None
+
+
 def _declared_pid(obj):
     if not isinstance(obj, dict) or obj.get("pid") in (None, ""):
         return None
     return str(obj.get("pid")).strip()
 
 
-def select_mako_runtime_state(entries, game_pid):
-    """
-    Pick the MAKO runtime-state JSON belonging to `game_pid` from (path, mtime, json_obj) entries.
+def _declared_start_ticks(obj):
+    if not isinstance(obj, dict) or obj.get("process_start_ticks") in (None, ""):
+        return None
+    try:
+        return int(obj.get("process_start_ticks"))
+    except (TypeError, ValueError):
+        return None
 
-    Order: explicit JSON `pid == game_pid` -> filename containing the complete digit-bounded PID
-    token (rejected when the JSON declares a different pid) -> newest file that does not declare a
-    different pid. Returns (path, matched_by) or (None, None).
+
+def select_mako_runtime_state(entries, game_pid, game_pids=None, game_start_ticks=None):
     """
-    pid_s = str(game_pid)
+    Pick the MAKO runtime-state JSON belonging to `game_pid` (or its PID-namespace aliases in
+    Flatpak/containers) from (path, mtime, json_obj) entries.
+
+    Order: explicit JSON `pid` + `process_start_ticks` match -> explicit JSON `pid` in pid_set
+    (not contradicting `game_start_ticks`) -> filename containing a complete digit-bounded PID
+    token (rejected when the JSON declares a different pid) -> newest file with no conflicting pid.
+    Returns (path, matched_by) or (None, None).
+    """
+    pid_set = {str(game_pid)}
+    for p in (game_pids or ()):
+        if p is not None:
+            pid_set.add(str(p))
     ordered = sorted(entries or [], key=lambda e: -(e[1] or 0.0))
+
+    if game_start_ticks is not None:
+        for path, _mtime, obj in ordered:
+            if _declared_pid(obj) in pid_set and _declared_start_ticks(obj) == game_start_ticks:
+                return path, "pid"
+
     for path, _mtime, obj in ordered:
-        if _declared_pid(obj) == pid_s:
-            return path, "pid"
-    token_re = re.compile(r"(?<!\d)" + re.escape(pid_s) + r"(?!\d)")
+        if _declared_pid(obj) in pid_set:
+            st = _declared_start_ticks(obj)
+            if game_start_ticks is None or st is None or st == game_start_ticks:
+                return path, "pid"
+
+    token_res = [re.compile(r"(?<!\d)" + re.escape(p) + r"(?!\d)") for p in sorted(pid_set)]
     for path, _mtime, obj in ordered:
         stem = os.path.splitext(os.path.basename(path))[0]
-        if token_re.search(stem) and _declared_pid(obj) is None:
+        if any(rx.search(stem) for rx in token_res) and _declared_pid(obj) is None:
             return path, "filename"
+
     for path, _mtime, obj in ordered:
         if _declared_pid(obj) is None:
             return path, "newest"
@@ -609,7 +668,7 @@ def probe_steamosctl(env):
     res = {}
     for key, sub in (("cpu_scheduler", "get-cpu-scheduler"), ("cpu_boost", "get-cpu-boost-state"), ("tdp_limit", "get-tdp-limit")):
         rc, out, _ = run(["steamosctl", sub], env=env, timeout=2.0)
-        res[key] = out.splitlines()[0].strip() if rc == 0 and out else None
+        res[key] = clean_steamosctl_value(out.splitlines()[0]) if rc == 0 and out else None
     return res
 
 
@@ -785,7 +844,14 @@ if game_pid:
             except ValueError:
                 obj = None
             rs_entries.append((f, mtime, obj if isinstance(obj, dict) else None))
-        chosen, matched_by = select_mako_runtime_state(rs_entries, game_pid)
+        game_nspids = parse_nspids(read_text("/proc/%d/status" % game_pid, 8192))
+        game_start_ticks = parse_pid_start_ticks(read_text("/proc/%d/stat" % game_pid, 4096))
+        chosen, matched_by = select_mako_runtime_state(
+            rs_entries,
+            game_pid,
+            game_pids=game_nspids,
+            game_start_ticks=game_start_ticks,
+        )
         if chosen:
             j = next((e[2] for e in rs_entries if e[0] == chosen), None) or {}
             chosen_mtime = next((e[1] for e in rs_entries if e[0] == chosen), None)
@@ -1051,15 +1117,19 @@ def render_live_terminal(host: str, data: dict[str, Any], verdict: dict[str, str
                 state = "active"
             else:
                 state = "inactive"
+            flow_val = _num(mrt.get("effective_flow_scale"))
+            flow_str = f"{flow_val:.2f}".rstrip("0").rstrip(".") if flow_val is not None else "n/a"
             out.append(
                 f"MAKO FG  : {state} (profile {mrt.get('profile') or 'n/a'}, model {mrt.get('model') or 'n/a'}, "
-                f"flow {mrt.get('effective_flow_scale') if mrt.get('effective_flow_scale') is not None else 'n/a'}, "
+                f"flow {flow_str}, "
                 f"{mrt.get('matched_by')} state {_fmt(mrt.get('age_sec'), 's')} old)"
             )
         ulog = game.get("upscaler_log")
         if ulog:
+            uage = _num(ulog.get("age_sec"))
+            uage_str = f" (log {int(uage)}s old)" if uage is not None else ""
             out.append(
-                f"Upscaler : {os.path.basename(str(ulog.get('file') or 'log'))}: HLX-FSR-4 {_yes_no(ulog.get('hlx_fsr4'))}, "
+                f"Upscaler : {os.path.basename(str(ulog.get('file') or 'log'))}{uage_str}: HLX-FSR-4 {_yes_no(ulog.get('hlx_fsr4'))}, "
                 f"INT8 Lite {_yes_no(ulog.get('int8_lite'))}, FFX evaluate {_yes_no(ulog.get('ffx_evaluate'))}, "
                 f"model-e {_yes_no(ulog.get('model_e'))}, render {ulog.get('render_resolution') or 'n/a'}"
             )

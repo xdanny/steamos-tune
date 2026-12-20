@@ -464,6 +464,29 @@ class TestLiveCliAndCollector(unittest.TestCase):
         self.assertNotIn("token", json.dumps(data["decky"]).lower())
         self.assertIn(live.classify_live_verdict(data)["verdict"], live.LIVE_VERDICTS)
 
+    def test_flatpak_nspid_start_ticks_and_steamosctl_cleaning(self) -> None:
+        self.assertEqual(live.parse_nspids("Name:\tCyberpunk\nNSpid:\t39371\t795\nState:\tR\n"), [39371, 795])
+        self.assertEqual(live.parse_nspids("Name:\tfoo\n"), [])
+        # /proc/<pid>/stat field 22 (fields[19] after `) `) is starttime
+        stat_sample = "39371 (GameThread) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 14459964 20 21"
+        self.assertEqual(live.parse_pid_start_ticks(stat_sample), 14459964)
+        self.assertEqual(live.clean_steamosctl_value("CPU Scheduler: lavd"), "lavd")
+        self.assertEqual(live.clean_steamosctl_value("CPU Boost State: enabled"), "enabled")
+        self.assertEqual(live.clean_steamosctl_value("TDP limit: 15"), "15")
+        self.assertEqual(live.clean_steamosctl_value("lavd"), "lavd")
+        entries = [
+            ("/rs/795-14459964-frame-generation.json", 100.0, {"pid": 795, "process_start_ticks": 14459964, "frame_generation_active": True}),
+            ("/rs/795-99999999-frame-generation.json", 200.0, {"pid": 795, "process_start_ticks": 99999999, "frame_generation_active": False}),
+        ]
+        chosen, how = live.select_mako_runtime_state(entries, 39371, game_pids=[39371, 795], game_start_ticks=14459964)
+        self.assertEqual((chosen, how), ("/rs/795-14459964-frame-generation.json", "pid"))
+        # Float formatting strips f32 tail noise
+        data = _game_data()
+        data["game"]["mako_runtime"]["effective_flow_scale"] = 0.800000012
+        out = live.render_live_terminal("deck@host", data, live.classify_live_verdict(data), no_color=True)
+        self.assertIn("flow 0.8,", out)
+        self.assertNotIn("0.800000012", out)
+
 
 if __name__ == "__main__":
     unittest.main()
