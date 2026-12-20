@@ -35,7 +35,15 @@ from typing import Any
 from . import __version__
 from .hardware import HardwareProfile, resolve_hardware_profile
 from .live import DEFAULT_SAMPLE_SEC, parse_sample_seconds, run_live
-from .optimizer import VALID_OPTIMIZE_COMPONENTS, parse_optimize_only, run_optimize
+from .optimizer import (
+    DEFAULT_OPTIMIZE_PRESET,
+    VALID_OPTIMIZE_COMPONENTS,
+    VALID_OPTIMIZE_PRESETS,
+    parse_game_filter,
+    parse_optimize_only,
+    parse_optimize_preset,
+    run_optimize,
+)
 from .provisioner import parse_setup_only, run_setup
 from .updater import _extract_ge_token, _norm_ver, apply_updates
 
@@ -2833,10 +2841,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # 3. `optimize`
     p_opt = sub.add_parser(
         "optimize",
-        help="Backup-first hardware-aware MAKO profile & per-game graphics optimizer (with --rollback)",
+        help="Backup-first hardware-aware MAKO profile & per-game graphics optimizer (with --preset, --game, --rollback)",
     )
     _add_ssh_args(p_opt)
     p_opt.add_argument("--dry-run", action="store_true", help="Preview planned file optimizations without writing any changes")
+    p_opt.add_argument(
+        "--preset",
+        choices=VALID_OPTIMIZE_PRESETS,
+        default=DEFAULT_OPTIMIZE_PRESET,
+        help=(
+            f"Optimization preset for MAKO FG & per-game AAA configs "
+            f"(default: {DEFAULT_OPTIMIZE_PRESET}; battery disables FG for lowest APU wattage)"
+        ),
+    )
+    p_opt.add_argument(
+        "--game",
+        dest="game_filter",
+        action="append",
+        default=None,
+        metavar="FILTER",
+        help=(
+            "Restrict optimizations to matching game(s) (repeatable or comma-separated "
+            "case-insensitive name/alias, e.g. `--game cyberpunk` or `--game rdr2,witcher3,gow,tsushima,oblivion,gtav,sekiro`)"
+        ),
+    )
     p_opt.add_argument("--only", help=f"Comma-separated subset of targets: {','.join(VALID_OPTIMIZE_COMPONENTS)}")
     p_opt.add_argument("--list-backups", action="store_true", help="List available backup snapshots under ~/.local/share/steamos-tune/backups/")
     p_opt.add_argument("--rollback", metavar="BACKUP_ID", help="Restore files from a backup snapshot ID (or `latest`)")
@@ -2887,8 +2915,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     try:
         if args.command == "setup" and args.only:
             parse_setup_only(args.only)
-        elif args.command == "optimize" and args.only:
-            parse_optimize_only(args.only)
+        elif args.command == "optimize":
+            if args.only:
+                parse_optimize_only(args.only)
+            args.preset = parse_optimize_preset(args.preset)
+            args.game_filter = parse_game_filter(args.game_filter)
     except ValueError as exc:
         top.error(str(exc))
 
@@ -3007,6 +3038,8 @@ def main(argv: list[str] | None = None) -> int:
                 rollback_id=None,
                 batch_mode=args.batch,
                 as_json=args.as_json,
+                preset=args.preset,
+                game_filter=args.game_filter,
             )
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)

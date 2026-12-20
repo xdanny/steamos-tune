@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from typing import Any
 import unittest
 
 from steamos_tune.hardware import resolve_hardware_profile
@@ -116,18 +117,20 @@ class TestOptimizerTransformers(unittest.TestCase):
 
         ob_gus = "[ScalabilityGroups]\nsg.ShadowQuality=2\n\n[/Script/Altar.AltarGameUserSetting]\nbUseVSync=True\nFrameRateLimit=60.000000\n"
         gus_out, gus_chg = optimizer.tune_oblivion_game_user_settings_ini(ob_gus, self.deck_hw)
-        self.assertEqual(len(gus_chg), 2)
+        self.assertEqual(len(gus_chg), 3)
+        self.assertIn("sg.ShadowQuality=0", gus_out)
         self.assertIn("bUseVSync=False", gus_out)
         self.assertIn("FrameRateLimit=0.000000", gus_out)
         self.assertEqual(optimizer.tune_oblivion_game_user_settings_ini(gus_out, self.deck_hw)[1], [])
 
-        # God of War (including hidden FPSLimit cap)
+        # God of War (including hidden FPSLimit cap & balanced DLSSQuality on handhelds)
         gow = "[Graphics]\nVsync=On\nTripleBuffering=On\nLatencyStats=On\nFPSLimit=60\nDLSSQuality=Performance\n"
         gow_out, gow_chg = optimizer.tune_gow_settings_ini(gow, self.deck_hw)
-        self.assertEqual(len(gow_chg), 4)
+        self.assertEqual(len(gow_chg), 5)
         self.assertIn("LatencyStats=Off", gow_out)
         self.assertIn("Vsync=Off", gow_out)
         self.assertIn("FPSLimit=Off", gow_out)
+        self.assertIn("DLSSQuality=Balanced", gow_out)
 
         # Ghost of Tsushima & Nine Sols Wine user.reg (8-digit hex dword preservation!)
         got_reg = (
@@ -332,6 +335,275 @@ class TestOptimizerTransformers(unittest.TestCase):
         self.assertEqual(optimizer.tune_optiscaler_ini_hygiene_bytes(cleaned_opti)[1], [])
         quiet_4 = b"[Log]\nLogToFile=false\nLogLevel=4\n[FSR]\nFsr4EnableWatermark=false\n"
         self.assertEqual(optimizer.tune_optiscaler_ini_hygiene_bytes(quiet_4)[1], [])
+
+    def test_mako_conf_toml_all_four_presets_reversible_and_game_filter(self) -> None:
+        conf = (
+            'version = 2\n\n'
+            '[[profile]]\n'
+            'name = "Cyberpunk 2077"\n'
+            'active_in = ["Cyberpunk2077.exe"]\n'
+            'mako_fg_mode = "balanced"\n'
+            'flow_scale = 0.8\n'
+            'anti_lag = true\n\n'
+            '[[profile]]\n'
+            'name = "Red Dead Redemption 2"\n'
+            'active_in = ["RDR2.exe"]\n'
+            'mako_fg_mode = "balanced"\n'
+            'flow_scale = 0.8\n'
+            'anti_lag = true\n'
+        )
+        # 1. --preset performance + --game rdr2 tunes ONLY Red Dead Redemption 2 to 0.7!
+        perf_rdr, chg_p = optimizer.tune_mako_conf_toml(conf, self.deck_hw, preset="performance", game_filters=["rdr2"])
+        self.assertTrue(any("Red Dead Redemption 2" in c and "0.7" in c for c in chg_p))
+        self.assertFalse(any("Cyberpunk 2077" in c for c in chg_p))
+        blks = perf_rdr.split("[[profile]]")
+        self.assertIn("flow_scale = 0.8", blks[1])  # Cyberpunk untouched
+        self.assertIn("flow_scale = 0.7", blks[2])  # RDR2 moved to 0.7
+        # Blank line between profiles preserved
+        self.assertIn("\n\n[[profile]]\n", perf_rdr)
+
+        # 2. --preset quality moves all profiles to 0.85
+        qual_all, _ = optimizer.tune_mako_conf_toml(perf_rdr, self.deck_hw, preset="quality")
+        self.assertEqual(qual_all.count("flow_scale = 0.85"), 2)
+        self.assertEqual(optimizer.tune_mako_conf_toml(qual_all, self.deck_hw, preset="quality")[1], [])
+
+        # 3. --preset battery sets frame_generation_enabled = false and keeps anti_lag = true
+        bat_all, chg_b = optimizer.tune_mako_conf_toml(qual_all, self.deck_hw, preset="battery")
+        self.assertEqual(len(chg_b), 2)
+        self.assertEqual(bat_all.count("frame_generation_enabled = false"), 2)
+        self.assertEqual(optimizer.tune_mako_conf_toml(bat_all, self.deck_hw, preset="battery")[1], [])
+
+        # 4. Switching back from battery -> balanced restores frame_generation_enabled = true and flow_scale = 0.8!
+        bal_restored, chg_bal = optimizer.tune_mako_conf_toml(bat_all, self.deck_hw, preset="balanced")
+        self.assertGreaterEqual(len(chg_bal), 4)
+        self.assertEqual(bal_restored.count("frame_generation_enabled = true"), 2)
+        self.assertNotIn("frame_generation_enabled = false", bal_restored)
+        self.assertEqual(bal_restored.count("flow_scale = 0.8"), 2)
+        self.assertEqual(optimizer.tune_mako_conf_toml(bal_restored, self.deck_hw, preset="balanced")[1], [])
+
+    def test_all_eight_aaa_games_across_all_four_presets_and_desktop_safety(self) -> None:
+        # 1. Cyberpunk 2077 across performance / balanced / quality / battery
+        cp_base = json.dumps(
+            {
+                "version": 80,
+                "data": [
+                    {
+                        "group_name": "/graphics/presets",
+                        "options": [{"name": "FSR4", "is_dynamic": True, "value": "Ultra", "index": 1}],
+                    },
+                    {
+                        "group_name": "/graphics/advanced",
+                        "options": [
+                            {"name": "Anisotropy", "value": 4, "index": 1, "values": [1, 4, 8, 16]},
+                            {"name": "ShadowMeshQuality", "value": "High", "index": 2, "values": ["Low", "Medium", "High"]},
+                            {"name": "LODPreset", "value": "High", "index": 2, "values": ["Low", "Medium", "High"]},
+                        ],
+                    },
+                ],
+            },
+            indent=4,
+        ) + "\n"
+        cp_perf, _ = optimizer.tune_cyberpunk_user_settings_json(cp_base, self.deck_hw, preset="performance")
+        cp_qual, _ = optimizer.tune_cyberpunk_user_settings_json(cp_perf, self.deck_hw, preset="quality")
+        cp_bat, _ = optimizer.tune_cyberpunk_user_settings_json(cp_qual, self.deck_hw, preset="battery")
+
+        def cp_opts(txt: str) -> dict[str, Any]:
+            return {o["name"]: o for g in json.loads(txt)["data"] for o in g["options"]}
+
+        self.assertEqual((cp_opts(cp_perf)["FSR4"]["value"], cp_opts(cp_perf)["FSR4"]["index"]), ("Performance", 4))
+        self.assertEqual((cp_opts(cp_perf)["Anisotropy"]["value"], cp_opts(cp_perf)["Anisotropy"]["index"]), (8, 2))
+        self.assertEqual((cp_opts(cp_qual)["FSR4"]["value"], cp_opts(cp_qual)["FSR4"]["index"]), ("Quality", 2))
+        self.assertEqual((cp_opts(cp_qual)["Anisotropy"]["value"], cp_opts(cp_qual)["Anisotropy"]["index"]), (16, 3))
+        self.assertEqual((cp_opts(cp_qual)["ShadowMeshQuality"]["value"], cp_opts(cp_qual)["ShadowMeshQuality"]["index"]), ("Medium", 1))
+        self.assertEqual((cp_opts(cp_qual)["LODPreset"]["value"], cp_opts(cp_qual)["LODPreset"]["index"]), ("Medium", 1))
+        self.assertEqual((cp_opts(cp_bat)["FSR4"]["value"], cp_opts(cp_bat)["FSR4"]["index"]), ("Balanced", 3))
+
+        # 2. Red Dead Redemption 2
+        rdr_xml = (
+            '<rage>\n'
+            '  <asyncComputeEnabled value="false" />\n'
+            '  <transferQueuesEnabled value="false" />\n'
+            '  <tripleBuffered value="true" />\n'
+            '  <waterReflectionSSR value="true" />\n'
+            '  <anisotropicFiltering value="16" />\n'
+            '</rage>\n'
+        )
+        rdr_p, _ = optimizer.tune_rdr2_system_xml(rdr_xml, self.deck_hw, preset="performance")
+        self.assertIn('<waterReflectionSSR value="false" />', rdr_p)
+        self.assertIn('<anisotropicFiltering value="4" />', rdr_p)
+        rdr_b, _ = optimizer.tune_rdr2_system_xml(rdr_p, self.deck_hw, preset="balanced")
+        self.assertIn('<anisotropicFiltering value="8" />', rdr_b)
+        rdr_q, _ = optimizer.tune_rdr2_system_xml(rdr_b, self.deck_hw, preset="quality")
+        self.assertIn('<anisotropicFiltering value="16" />', rdr_q)
+
+        # 3. The Witcher 3 (exact CDPR `MaxTextureAnizotropy` spelling + FSR2Quality + in-game FG off)
+        w3_ini = (
+            "[PostProcess]\nDLSSGMode=1\nFSRFramegen=1\nFSR2Quality=1\n"
+            "[Rendering]\nLimitFPS=60\nEnableRT=true\nHairWorksLevel=2\nVSync=true\n"
+            "MotionBlurIntensity=1\nMaxTextureAnizotropy=16\nTextureDownscale=0\n"
+            "DetailTextureDownscale=0\nAtlasTextureDownscale=0\n"
+        )
+        w3_p, _ = optimizer.tune_witcher3_dx12_settings(w3_ini, self.deck_hw, preset="performance")
+        self.assertIn("FSR2Quality=3", w3_p)
+        self.assertIn("MaxTextureAnizotropy=8", w3_p)
+        self.assertIn("TextureDownscale=1", w3_p)
+        self.assertIn("DLSSGMode=0", w3_p)
+        self.assertIn("FSRFramegen=0", w3_p)
+        w3_b, _ = optimizer.tune_witcher3_dx12_settings(w3_p, self.deck_hw, preset="balanced")
+        self.assertIn("FSR2Quality=2", w3_b)
+        w3_q, _ = optimizer.tune_witcher3_dx12_settings(w3_b, self.deck_hw, preset="quality")
+        self.assertIn("FSR2Quality=1", w3_q)
+        self.assertIn("MaxTextureAnizotropy=16", w3_q)
+        self.assertIn("TextureDownscale=0", w3_q)
+        self.assertIn("DetailTextureDownscale=0", w3_q)
+        self.assertIn("AtlasTextureDownscale=0", w3_q)
+
+        # 4. God of War (inline `; Values: ...` comment preservation!)
+        gow_ini = (
+            "[Settings]\n"
+            "Vsync=On                     ; Values: Off, On\n"
+            "TripleBuffering=On           ; Values: Off, On\n"
+            "DLSSQuality=UltraQuality     ; Values: Off, UltraPerformance, Performance, Balanced, Quality, UltraQuality\n"
+            "LatencyStats=On              ; Values: Off, On\n"
+            "ShadowQuality=Ultra          ; Values: Low, Original, High, Ultra\n"
+            "FPSLimit=60                  ; Values: Off, 30, 60\n"
+        )
+        gow_p, _ = optimizer.tune_gow_settings_ini(gow_ini, self.deck_hw, preset="performance")
+        self.assertIn("DLSSQuality=Performance     ; Values:", gow_p)
+        self.assertIn("ShadowQuality=Low          ; Values:", gow_p)
+        gow_q, _ = optimizer.tune_gow_settings_ini(gow_p, self.deck_hw, preset="quality")
+        self.assertIn("DLSSQuality=Quality     ; Values:", gow_q)
+        self.assertIn("ShadowQuality=Original          ; Values:", gow_q)
+        # Desktop RTX leaves DLSSQuality/ShadowQuality/LatencyStats untouched while clearing Vsync/TripleBuffering/FPSLimit
+        gow_dt, _ = optimizer.tune_gow_settings_ini(gow_ini, self.desktop_rtx, preset="balanced")
+        self.assertIn("DLSSQuality=UltraQuality", gow_dt)
+        self.assertIn("ShadowQuality=Ultra", gow_dt)
+        self.assertIn("LatencyStats=On", gow_dt)
+        self.assertIn("FPSLimit=Off", gow_dt)
+
+        # 5. Ghost of Tsushima (`AntilagMode=0`, `TextureFiltering`, `TextureQuality`, `ScreenSpaceReflections`, `DOFQuality`)
+        got_reg = (
+            "WINE REGISTRY Version 2\n\n"
+            "[Software\\\\Sucker Punch Productions\\\\Ghost of Tsushima DIRECTOR'S CUT\\\\Graphics] 1700000001\n"
+            '"AntilagMode"=dword:00000001\n'
+            '"AsyncCompute"=dword:00000000\n'
+            '"VSync"=dword:00000001\n'
+            '"FrameGen"=dword:00000001\n'
+            '"DLSSG"=dword:00000001\n'
+            '"ScreenSpaceReflections"=dword:00000002\n'
+            '"DOFQuality"=dword:00000002\n'
+            '"Vignette"=dword:00000001\n'
+            '"LensFlares"=dword:00000001\n'
+            '"TextureQuality"=dword:00000003\n'
+            '"TextureFiltering"=dword:00000001\n'
+            '"ShadowQuality"=dword:00000003\n'
+            '"VolumetricFogQuality"=dword:00000003\n'
+        )
+        got_b, _ = optimizer.tune_got_user_reg(got_reg, self.deck_hw, preset="balanced")
+        self.assertIn('"AntilagMode"=dword:00000000', got_b)
+        self.assertIn('"ScreenSpaceReflections"=dword:00000000', got_b)
+        self.assertIn('"DOFQuality"=dword:00000000', got_b)
+        self.assertIn('"Vignette"=dword:00000000', got_b)
+        self.assertIn('"LensFlares"=dword:00000000', got_b)
+        self.assertIn('"TextureQuality"=dword:00000002', got_b)
+        self.assertIn('"TextureFiltering"=dword:00000003', got_b)
+        got_p, _ = optimizer.tune_got_user_reg(got_b, self.deck_hw, preset="performance")
+        self.assertIn('"TextureQuality"=dword:00000001', got_p)
+        got_q, _ = optimizer.tune_got_user_reg(got_p, self.deck_hw, preset="quality")
+        self.assertIn('"TextureQuality"=dword:00000002', got_q)
+        self.assertIn('"TextureFiltering"=dword:00000004', got_q)
+        self.assertIn('"ShadowQuality"=dword:00000001', got_q)
+
+        # 6. Oblivion Remastered (`Engine.ini` + `GameUserSettings.ini` `[ScalabilityGroups]`)
+        ob_eng_q, _ = optimizer.tune_oblivion_engine_ini("[SystemSettings]\n", self.deck_hw, preset="quality")
+        self.assertIn("r.VolumetricFog.GridPixelSize=8", ob_eng_q)
+        ob_gus_full = (
+            "[ScalabilityGroups]\n"
+            "sg.ResolutionQuality=100.000000\n"
+            "sg.ViewDistanceQuality=3\n"
+            "sg.ShadowQuality=3\n"
+            "sg.GlobalIlluminationQuality=3\n"
+            "sg.ReflectionQuality=3\n"
+            "sg.FoliageQuality=3\n"
+            "sg.TextureQuality=3\n\n"
+            "[/Script/Altar.AltarGameUserSetting]\n"
+            "bUseVSync=True\n"
+            "FrameRateLimit=60.000000\n"
+        )
+        gus_p, _ = optimizer.tune_oblivion_game_user_settings_ini(ob_gus_full, self.deck_hw, preset="performance")
+        self.assertIn("sg.ResolutionQuality=50", gus_p)
+        self.assertIn("sg.TextureQuality=1", gus_p)
+        self.assertIn("sg.ViewDistanceQuality=0", gus_p)
+        gus_q, _ = optimizer.tune_oblivion_game_user_settings_ini(gus_p, self.deck_hw, preset="quality")
+        self.assertIn("sg.ResolutionQuality=65", gus_q)
+        self.assertIn("sg.TextureQuality=2", gus_q)
+        self.assertIn("sg.ViewDistanceQuality=2", gus_q)
+        # Desktop RTX skips [ScalabilityGroups] downgrades while still clearing bUseVSync & FrameRateLimit
+        gus_dt, _ = optimizer.tune_oblivion_game_user_settings_ini(ob_gus_full, self.desktop_rtx, preset="balanced")
+        self.assertIn("sg.ResolutionQuality=100.000000", gus_dt)
+        self.assertIn("bUseVSync=False", gus_dt)
+        self.assertIn("FrameRateLimit=0.000000", gus_dt)
+
+        # 7. Grand Theft Auto V Enhanced (`settings.xml`)
+        gta_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<Settings>\n"
+            "  <graphics>\n"
+            '    <ShadowQuality value="3" />\n'
+            '    <AnisotropicFiltering value="4" />\n'
+            '    <ResScalingType value="0" />\n'
+            '    <FrameGenType value="1" />\n'
+            '    <TextureQuality value="3" />\n'
+            '    <fsr3Quality value="0" />\n'
+            '    <dlssQuality value="0" />\n'
+            '    <MotionBlurStrength value="0.500000" />\n'
+            '    <Raytracing_Enabled value="true" />\n'
+            '    <RTShadows_Enabled value="true" />\n'
+            '    <RTAmbientOcclusion_Enabled value="true" />\n'
+            '    <RTReflection_Enabled value="true" />\n'
+            '    <RTIndirectDiffuse_Enabled value="true" />\n'
+            "  </graphics>\n"
+            "  <video>\n"
+            '    <VSync value="1" />\n'
+            '    <ReflexMode value="1" />\n'
+            '    <FrameLimit value="60" />\n'
+            "  </video>\n"
+            "</Settings>\n"
+        )
+        gta_p, _ = optimizer.tune_gtav_settings_xml(gta_xml, self.deck_hw, preset="performance")
+        self.assertIn('<VSync value="0" />', gta_p)
+        self.assertIn('<FrameLimit value="0" />', gta_p)
+        self.assertIn('<FrameGenType value="0" />', gta_p)
+        self.assertIn('<ReflexMode value="0" />', gta_p)
+        self.assertIn('<Raytracing_Enabled value="false" />', gta_p)
+        self.assertIn('<RTIndirectDiffuse_Enabled value="false" />', gta_p)
+        self.assertIn('<ResScalingType value="3" />', gta_p)
+        self.assertIn('<fsr3Quality value="3" />', gta_p)
+        self.assertIn('<dlssQuality value="3" />', gta_p)
+        self.assertIn('<ShadowQuality value="0" />', gta_p)
+        gta_b, _ = optimizer.tune_gtav_settings_xml(gta_p, self.deck_hw, preset="balanced")
+        self.assertIn('<fsr3Quality value="2" />', gta_b)
+        self.assertIn('<dlssQuality value="2" />', gta_b)
+        self.assertIn('<AnisotropicFiltering value="8" />', gta_b)
+        self.assertIn('<ShadowQuality value="1" />', gta_b)
+        gta_q, _ = optimizer.tune_gtav_settings_xml(gta_b, self.deck_hw, preset="quality")
+        self.assertIn('<fsr3Quality value="1" />', gta_q)
+        self.assertIn('<dlssQuality value="1" />', gta_q)
+        self.assertIn('<TextureQuality value="2" />', gta_q)
+        self.assertIn('<AnisotropicFiltering value="16" />', gta_q)
+        self.assertEqual(optimizer.tune_gtav_settings_xml(gta_q, self.deck_hw, preset="quality")[1], [])
+
+        # 8. Sekiro across performance -> balanced -> quality -> battery (BOM-less UTF-16LE preserved!)
+        sek_raw = "<config><SSAO>MAX</SSAO><ShadowQuality>MAX</ShadowQuality><VolumetricEffectQuality>MAX</VolumetricEffectQuality><MotionBlur>HIGH</MotionBlur></config>".encode("utf-16-le")
+        sek_p, _ = optimizer.tune_sekiro_graphics_xml_bytes(sek_raw, self.deck_hw, preset="performance")
+        self.assertFalse(sek_p.startswith(b"\xff\xfe"))
+        self.assertIn("<SSAO>LOW</SSAO>", sek_p.decode("utf-16-le"))
+        sek_q, _ = optimizer.tune_sekiro_graphics_xml_bytes(sek_p, self.deck_hw, preset="quality")
+        self.assertFalse(sek_q.startswith(b"\xff\xfe"))
+        self.assertIn("<SSAO>HIGH</SSAO>", sek_q.decode("utf-16-le"))
+        self.assertIn("<VolumetricEffectQuality>MEDIUM</VolumetricEffectQuality>", sek_q.decode("utf-16-le"))
+        sek_bat, _ = optimizer.tune_sekiro_graphics_xml_bytes(sek_q, self.deck_hw, preset="battery")
+        self.assertIn("<SSAO>LOW</SSAO>", sek_bat.decode("utf-16-le"))
 
 
 class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
@@ -591,6 +863,177 @@ class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
             self.assertEqual(cp_p.read_bytes(), orig_cp)
             self.assertEqual(hcfg_p.read_bytes(), orig_hcfg)
             self.assertEqual(active_opti.read_bytes(), orig_opti)
+
+    def test_game_filter_word_boundaries_gtav_e2e_isolation_and_rollback(self) -> None:
+        # Short 3-letter aliases (`got`, `gow`, `gta`) must match canonical targets without false substring hits
+        self.assertTrue(optimizer.matches_game_filter("tsushima", ["got"]))
+        self.assertTrue(optimizer.matches_game_filter("Ghost of Tsushima", ["got"]))
+        self.assertFalse(optimizer.matches_game_filter("The Forgotten City", ["got"]))
+        self.assertFalse(optimizer.matches_game_filter("Gothic Remake", ["got"]))
+        self.assertTrue(optimizer.matches_game_filter("GodOfWar/OptiScaler.ini", ["gow"]))
+        self.assertFalse(optimizer.matches_game_filter("Glasgow Simulator", ["gow"]))
+        self.assertTrue(optimizer.matches_game_filter("gtav", ["gta"]))
+        self.assertTrue(optimizer.matches_game_filter("Grand Theft Auto V Enhanced", ["gta"]))
+        self.assertTrue(optimizer.matches_game_filter("Grand Theft Auto IV", ["gta"]))
+        self.assertFalse(optimizer.matches_game_filter("Logtable Viewer", ["gta"]))
+
+        # Codex P2 regression: exact game/AppID selectors must NEVER spill into sibling franchise titles!
+        self.assertFalse(optimizer.matches_game_filter("The Witcher 2", ["witcher3"]))
+        self.assertFalse(optimizer.matches_game_filter("The Witcher 2", ["292030"]))
+        self.assertTrue(optimizer.matches_game_filter("The Witcher 3", ["witcher3"]))
+        self.assertTrue(optimizer.matches_game_filter("The Witcher 2", ["witcher"]))
+        self.assertTrue(optimizer.matches_game_filter("witcher3", ["witcher"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto IV", ["3240220"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto IV", ["gtav"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto VI", ["gtav"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto VI", ["3240220"]))
+        self.assertFalse(optimizer.matches_game_filter("Red Dead Redemption", ["rdr2"]))
+        self.assertFalse(optimizer.matches_game_filter("Red Dead Redemption", ["1174180"]))
+        self.assertFalse(optimizer.matches_game_filter("God of War Ragnarok", ["gow"]))
+        self.assertFalse(optimizer.matches_game_filter("God of War Ragnarok", ["1593500"]))
+        self.assertFalse(optimizer.matches_game_filter("VA-11 Hall-A: Cyberpunk Bartender Action", ["1091500"]))
+        self.assertFalse(optimizer.matches_game_filter("VA-11 Hall-A: Cyberpunk Bartender Action", ["cp2077"]))
+
+        # Codex P2 regression: localconfig.vdf resolves AppID 1091500 to canonical Cyberpunk 2077 names
+        # (and installed appmanifest_<appid>.acf titles) so `--game cyber` and `--game 2077` match!
+        cp_vdf = (
+            '"apps"\n{\n'
+            '"1091500"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n'
+            '"1086940"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n'
+            '}\n'
+        )
+        for sub_flt in (["cyber"], ["2077"], ["cyberpunk"], ["cp2077"], ["1091500"]):
+            v_out, v_chg = optimizer.tune_localconfig_vdf(cp_vdf, game_filters=sub_flt)
+            self.assertEqual(len(v_chg), 1, f"Expected 1091500 match for {sub_flt}")
+            self.assertIn('"1091500"\n{\n"LaunchOptions" ""\n}', v_out)
+            self.assertIn('"1086940"\n{\n"LaunchOptions" "~/lsfg %command%"\n}', v_out)
+        self.assertEqual(optimizer.tune_localconfig_vdf(cp_vdf, game_filters=["rdr2"])[1], [])
+        v_acf_out, v_acf_chg = optimizer.tune_localconfig_vdf(
+            cp_vdf, game_filters=["baldur"], appid_names={"1086940": "Baldur's Gate 3"}
+        )
+        self.assertEqual(len(v_acf_chg), 1)
+        self.assertIn('"1086940"\n{\n"LaunchOptions" ""\n}', v_acf_out)
+        self.assertIn('"1091500"\n{\n"LaunchOptions" "~/lsfg %command%"\n}', v_acf_out)
+
+        hw = resolve_hardware_profile({"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002"})
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+
+            # 1. MAKO conf.toml with BOTH Cyberpunk 2077 and Grand Theft Auto V Enhanced
+            mako_p = home / ".config/mako-render/conf.toml"
+            mako_p.parent.mkdir(parents=True)
+            orig_mako = (
+                '[[profile]]\nname = "Cyberpunk 2077"\nmako_fg_mode = "quality"\nflow_scale = 1.0\nanti_lag = false\n\n'
+                '[[profile]]\nname = "Grand Theft Auto V Enhanced"\nactive_in = ["GTA5_Enhanced.exe"]\n'
+                'mako_fg_mode = "quality"\nflow_scale = 1.0\nanti_lag = false\n'
+            ).encode("utf-8")
+            mako_p.write_bytes(orig_mako)
+
+            # 2. GTA V Enhanced settings.xml inside Heroic prefix + Cyberpunk UserSettings.json
+            gta_p = (
+                home
+                / "Games/Heroic/Prefixes/default/Grand Theft Auto V Enhanced/drive_c/users/steamuser/Documents/Rockstar Games/GTAV Enhanced/settings.xml"
+            )
+            gta_p.parent.mkdir(parents=True)
+            orig_gta = (
+                b'<Settings><graphics><Raytracing_Enabled value="true" /><fsr3Quality value="1" /></graphics>'
+                b'<video><VSync value="1" /><FrameLimit value="60" /></video></Settings>\n'
+            )
+            gta_p.write_bytes(orig_gta)
+
+            cp_p = (
+                home
+                / "Games/Heroic/Prefixes/default/Cyberpunk 2077/drive_c/users/steamuser/AppData/Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json"
+            )
+            cp_p.parent.mkdir(parents=True)
+            orig_cp = (
+                json.dumps(
+                    {
+                        "version": 80,
+                        "data": [{"group_name": "/graphics/presets", "options": [{"name": "FSR4", "is_dynamic": True, "value": "Ultra", "index": 1}]}],
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            cp_p.write_bytes(orig_cp)
+
+            # 3. Two active OptiScaler.ini files (GTA V vs Cyberpunk) + localconfig.vdf with two AppIDs (3240220 vs 814380)
+            gta_opti = home / "Games/Heroic/Grand Theft Auto V Enhanced/OptiScaler.ini"
+            cp_opti = home / "Games/Heroic/Cyberpunk 2077/bin/x64/OptiScaler.ini"
+            gta_opti.parent.mkdir(parents=True)
+            cp_opti.parent.mkdir(parents=True)
+            orig_opti = b"[Log]\nLogToFile=true\nLogLevel=1\n[FSR]\nFsr4EnableWatermark=true\n"
+            gta_opti.write_bytes(orig_opti)
+            cp_opti.write_bytes(orig_opti)
+
+            vdf_p = home / ".local/share/Steam/userdata/12345/config/localconfig.vdf"
+            vdf_p.parent.mkdir(parents=True)
+            orig_vdf = (
+                b'"apps"\n{\n'
+                b'"3240220"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n'
+                b'"814380"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n'
+                b'}\n'
+            )
+            vdf_p.write_bytes(orig_vdf)
+            (home / ".local/share/Steam/steamapps/common").mkdir(parents=True)
+
+            # Optimize ONLY `--game gtav` with `--preset performance`
+            res = optimizer.execute_local_optimize(
+                hw,
+                home_dir=home,
+                dry_run=False,
+                wineserver_running=False,
+                steam_running=False,
+                preset="performance",
+                game_filter=["gtav"],
+            )
+            self.assertEqual(res["preset"], "performance")
+            self.assertEqual(res["game_filter"], ["gtav"])
+            self.assertIsNotNone(res["backup_id"])
+
+            # Cyberpunk UserSettings.json, Cyberpunk OptiScaler.ini, Cyberpunk MAKO block, and Sekiro AppID 814380 MUST remain untouched!
+            self.assertEqual(cp_p.read_bytes(), orig_cp)
+            self.assertEqual(cp_opti.read_bytes(), orig_opti)
+            mako_after = mako_p.read_text(encoding="utf-8")
+            mako_blks = mako_after.split("[[profile]]")
+            self.assertIn('mako_fg_mode = "quality"\nflow_scale = 1.0\nanti_lag = false', mako_blks[1])
+            self.assertIn('mako_fg_mode = "balanced"\nflow_scale = 0.7\nanti_lag = true', mako_blks[2])
+
+            gta_after = gta_p.read_text(encoding="utf-8")
+            self.assertIn('<Raytracing_Enabled value="false" />', gta_after)
+            self.assertIn('<fsr3Quality value="3" />', gta_after)
+            self.assertIn('<VSync value="0" />', gta_after)
+            self.assertIn(b"LogToFile=false\nLogLevel=3\n", gta_opti.read_bytes())
+
+            vdf_after = vdf_p.read_text(encoding="utf-8")
+            self.assertIn('"3240220"\n{\n"LaunchOptions" ""\n}', vdf_after)
+            self.assertIn('"814380"\n{\n"LaunchOptions" "~/lsfg %command%"\n}', vdf_after)
+
+            rep = optimizer.format_optimize_report(hw.display_name, "deck@192.168.0.228", res, dry_run=False)
+            self.assertIn("preset: performance | games: gtav", rep)
+
+            # Full rollback restores every modified file byte-for-byte!
+            rb = optimizer.execute_local_rollback("latest", home_dir=home, wineserver_running=False, steam_running=False)
+            self.assertEqual(rb["backup_id"], res["backup_id"])
+            self.assertEqual(mako_p.read_bytes(), orig_mako)
+            self.assertEqual(gta_p.read_bytes(), orig_gta)
+            self.assertEqual(gta_opti.read_bytes(), orig_opti)
+            self.assertEqual(vdf_p.read_bytes(), orig_vdf)
+
+            # Verify installed appmanifest_<appid>.acf title resolution in execute_local_optimize
+            acf_p = home / ".local/share/Steam/steamapps/appmanifest_814380.acf"
+            acf_p.write_text('"AppState"\n{\n\t"appid"\t"814380"\n\t"name"\t"Sekiro: Shadows Die Twice"\n}\n', encoding="utf-8")
+            res_acf = optimizer.execute_local_optimize(
+                hw,
+                only="launch-options",
+                home_dir=home,
+                dry_run=True,
+                wineserver_running=False,
+                steam_running=False,
+                game_filter=["shadows"],
+            )
+            self.assertEqual(len(res_acf["changes"]), 1)
+            self.assertIn("Steam app `814380`", res_acf["changes"][0]["changes"][0])
 
 
 if __name__ == "__main__":
