@@ -196,11 +196,11 @@ ssh -t deck 'curl -L https://github.com/SteamDeckHomebrew/decky-installer/releas
    ```bash
    HEROIC_PROTON=~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton
    LATEST=$(ls -1d ~/.local/share/Steam/compatibilitytools.d/GE-Proton11-* | sort -V | tail -n 1)
-   mkdir -p "$HEROIC_PROTON"
-   rm -rf "$HEROIC_PROTON/GE-Proton-latest.new"
-   cp -aL "$LATEST" "$HEROIC_PROTON/GE-Proton-latest.new"
-   rm -rf "$HEROIC_PROTON/GE-Proton-latest"
-   mv "$HEROIC_PROTON/GE-Proton-latest.new" "$HEROIC_PROTON/GE-Proton-latest"
+   [ -d "$LATEST" ] && mkdir -p "$HEROIC_PROTON" \
+     && rm -rf "$HEROIC_PROTON/GE-Proton-latest.new" \
+     && cp -aL "$LATEST" "$HEROIC_PROTON/GE-Proton-latest.new" \
+     && rm -rf "$HEROIC_PROTON/GE-Proton-latest" \
+     && mv "$HEROIC_PROTON/GE-Proton-latest.new" "$HEROIC_PROTON/GE-Proton-latest"
    ```
 3. In Steam (**Settings -> Compatibility**), set the default Proton to your installed `GE-Proton11-*`.
 
