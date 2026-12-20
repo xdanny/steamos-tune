@@ -498,6 +498,10 @@ class TestLiveCliAndCollector(unittest.TestCase):
         # Steam UI (769) or unknown focus falls back to largest RSS
         self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=769)[1], 1001)
         self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=None)[1], 1001)
+        # Unset WINEPREFIX normalizes to <home>/.wine and does not match other prefixes
+        default_pfx = live.normalized_wineprefix({}, "/home/deck")
+        self.assertEqual(default_pfx, live.normalized_wineprefix({"WINEPREFIX": "/home/deck/.wine/"}, "/home/deck"))
+        self.assertNotEqual(default_pfx, live.normalized_wineprefix({"WINEPREFIX": "/home/deck/Games/Other"}, "/home/deck"))
 
 
 if __name__ == "__main__":

@@ -328,6 +328,14 @@ def aggregate_cpu_hogs(rows, min_pct=3.0, limit=6):
     return hogs[:limit]
 
 
+def normalized_wineprefix(env, home_dir):
+    """Normalize `WINEPREFIX` (defaulting an unset prefix to `<home>/.wine`) for exact server matching."""
+    raw = (env or {}).get("WINEPREFIX")
+    if raw and str(raw).strip():
+        return os.path.normpath(str(raw).strip())
+    return os.path.normpath(os.path.join(str(home_dir), ".wine"))
+
+
 def _candidate_matches_focused_app(env, focused_app):
     """Return True if process env matches Gamescope `focused_app` (raw AppID or 64-bit shortcut GameID)."""
     if focused_app in (None, 0, 769):
@@ -874,10 +882,11 @@ if game_pid:
 
         ntsync_active, ntsync_source = None, None
         if kind == "proton":
+            game_prefix = normalized_wineprefix(genv, HOME_S)
             ws_pids = [
                 pid for pid, p in procs.items()
                 if p["comm"] == "wineserver"
-                and (not genv.get("WINEPREFIX") or proc_env(pid).get("WINEPREFIX") == genv.get("WINEPREFIX"))
+                and normalized_wineprefix(proc_env(pid), HOME_S) == game_prefix
             ]
             for owner, pid in [("wineserver", w) for w in ws_pids] + [("game", game_pid)]:
                 links = fd_targets(pid)
