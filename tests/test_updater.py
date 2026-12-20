@@ -360,6 +360,142 @@ class TestOptiScalerRepairAndBashValidation(unittest.TestCase):
             self.assertEqual(p_vdf.returncode, 0, p_vdf.stderr.decode("utf-8", errors="replace"))
             self.assertIn(b"BASH_VDF_INPLACE_OK", p_vdf.stdout)
 
+    def test_mako_run_drift_regeneration_plan_bash_validation_and_live_verify_reminder(self) -> None:
+        data = _base_deck_telemetry()
+        hw = resolve_hardware_profile(data["system"])
+        upstream = _up_to_date_upstream()
+
+        # Stale mako-run (>60s older than configuration.py) triggers zero-sudo user-space regeneration
+        data["mako"]["mako_run"] = {
+            "present": True,
+            "older_by_sec": 360000.0,
+            "wrapper_format": "88",
+            "expected_wrapper_format": "89",
+        }
+        plan = updater.build_update_plan(data, hw, upstream)
+        self.assertTrue(plan["regenerate_mako_run"])
+        self.assertEqual(plan["root_steps"], [])
+        self.assertTrue(any("mako-run" in s for s in plan["user_steps"]))
+
+        # Verify v-prefixed / plugin-v-prefixed upstream version never produces `vv5.9.0` or `plugin-vplugin-v5.9.0`
+        for raw_ver in ("v5.9.0", "plugin-v5.9.0", "5.9.0"):
+            mako_blk = "\n".join(updater._bash_mako_user_block(raw_ver))
+            self.assertIn("plugin-v5.9.0/MAKO-Decky-v5.9.0.zip", mako_blk)
+            self.assertNotIn("vv5.9.0", mako_blk)
+            self.assertNotIn("plugin-vplugin-", mako_blk)
+
+        # Non-dry-run apply_updates prints the mandatory `Next step (verify live in-game):` reminder
+        buf = io.StringIO()
+        fake_proc = mock.MagicMock(returncode=0)
+        with mock.patch("shutil.which", return_value="/usr/bin/ssh"):
+            with mock.patch("subprocess.run", return_value=fake_proc):
+                with mock.patch("sys.stdout", buf):
+                    rc = updater.apply_updates(
+                        "deck@192.168.0.228", "/tmp/k", None, None, 10, data, hw, upstream, dry_run=False
+                    )
+        self.assertEqual(rc, 0)
+        self.assertIn("Next step (verify live in-game):", buf.getvalue())
+        self.assertIn("steamos-tune live deck@192.168.0.228", buf.getvalue())
+
+        # Execute `_bash_mako_regenerate_wrapper_block` end-to-end in bash with a mock ConfigurationService
+        bash_cmd = _find_bash_runner()
+        if bash_cmd:
+            regen_block = "\n".join(updater._bash_mako_regenerate_wrapper_block(prefer_staged=False, command_name="update"))
+            p_syn = subprocess.run([*bash_cmd, "-n"], input=regen_block.encode("utf-8"), capture_output=True)
+            self.assertEqual(p_syn.returncode, 0, p_syn.stderr.decode("utf-8", errors="replace"))
+
+            harness = (
+                "set -euo pipefail\n"
+                'TMPD="$(mktemp -d)"\n'
+                'trap \'rm -rf "$TMPD"\' EXIT\n'
+                'mkdir -p "$TMPD/bak" "$TMPD/.local/bin" "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin"\n'
+                'printf "#!/usr/bin/env bash\\n# old-wrapper\\nexec \\\"\\$@\\\"\\n" > "$TMPD/.local/bin/mako-run"\n'
+                'chmod +x "$TMPD/.local/bin/mako-run"\n'
+                'cat > "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin/__init__.py" <<\'EOF\'\n'
+                "EOF\n"
+                'cat > "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin/configuration.py" <<\'EOF\'\n'
+                "import os\n"
+                "class ConfigurationService:\n"
+                "    def __init__(self):\n"
+                '        self.mako_script_path = os.path.join(os.path.expanduser("~"), ".local/bin/mako-run")\n'
+                "    def _get_profile_data(self):\n"
+                '        return {"current_profile": "mako"}\n'
+                "    def _generate_script_content_for_profile(self, profile_data):\n"
+                '        return "#!/usr/bin/env bash\\n# mako-wrapper-format: 89\\nexport MAKO_PROFILE=mako\\nexec \\\"$@\\\"\\n"\n'
+                "EOF\n"
+                'export HOME="$TMPD" BAK="$TMPD/bak" STAMP="20261220_164500"\n'
+                + regen_block
+                + "\n"
+                'test -x "$TMPD/.local/bin/mako-run"\n'
+                'grep -q "mako-wrapper-format: 89" "$TMPD/.local/bin/mako-run"\n'
+                'test -f "$TMPD/bak/mako-run.bak"\n'
+                'grep -q "old-wrapper" "$TMPD/bak/mako-run.bak"\n'
+                'test -f "$TMPD/bak/manifest.json"\n'
+                'echo "MAKO_RUN_REGEN_E2E_OK"\n'
+            )
+            p_regen = subprocess.run([*bash_cmd, "-s"], input=harness.encode("utf-8"), capture_output=True, timeout=15)
+            self.assertEqual(p_regen.returncode, 0, p_regen.stderr.decode("utf-8", errors="replace"))
+            self.assertIn(b"MAKO_RUN_REGEN_E2E_OK", p_regen.stdout)
+
+            # Also verify the fallback `update_mako_script_from_profile_data` path records manifest.json
+            # on success AND auto-reverts `mako-run` from backup if `bash -n` fails!
+            fb_harness = (
+                "set -uo pipefail\n"
+                'TMPD="$(mktemp -d)"\n'
+                'trap \'rm -rf "$TMPD"\' EXIT\n'
+                'mkdir -p "$TMPD/bak1" "$TMPD/bak2" "$TMPD/.local/bin" "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin"\n'
+                'printf "#!/usr/bin/env bash\\n# orig-safe-wrapper\\nexec \\\"\\$@\\\"\\n" > "$TMPD/.local/bin/mako-run"\n'
+                'chmod 0755 "$TMPD/.local/bin/mako-run"\n'
+                'touch "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin/__init__.py"\n'
+                # 1. Broken bash output -> must fail AND restore orig-safe-wrapper intact
+                'cat > "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin/configuration.py" <<\'EOF\'\n'
+                "import os\n"
+                "class ConfigurationService:\n"
+                "    def __init__(self):\n"
+                '        self.mako_script_path = os.path.join(os.path.expanduser("~"), ".local/bin/mako-run")\n'
+                "    def _get_profile_data(self):\n"
+                '        return {"current_profile": "mako"}\n'
+                "    def update_mako_script_from_profile_data(self, profile_data):\n"
+                '        open(self.mako_script_path, "w").write("if [ broken syntax\\n")\n'
+                '        return {"success": True}\n'
+                "EOF\n"
+                'export HOME="$TMPD" BAK="$TMPD/bak1" STAMP="20261220_165000"\n'
+                "( set -euo pipefail\n"
+                + regen_block
+                + "\n)\n"
+                'RC=$?\n'
+                'test "$RC" -ne 0\n'
+                'grep -q "orig-safe-wrapper" "$TMPD/.local/bin/mako-run"\n'
+                'test -x "$TMPD/.local/bin/mako-run"\n'
+                'test ! -f "$TMPD/bak1/manifest.json"\n'
+                # 2. Valid bash output via fallback (written 0644 by service) -> chmod 0755 + manifest.json recorded
+                'cat > "$TMPD/homebrew/plugins/Mako/py_modules/mako_plugin/configuration.py" <<\'EOF\'\n'
+                "import os\n"
+                "class ConfigurationService:\n"
+                "    def __init__(self):\n"
+                '        self.mako_script_path = os.path.join(os.path.expanduser("~"), ".local/bin/mako-run")\n'
+                "    def _get_profile_data(self):\n"
+                '        return {"current_profile": "mako"}\n'
+                "    def update_mako_script_from_profile_data(self, profile_data):\n"
+                '        open(self.mako_script_path, "w").write("#!/usr/bin/env bash\\n# fallback-89\\nexec \\\"$@\\\"\\n")\n'
+                "        os.chmod(self.mako_script_path, 0o644)\n"
+                '        return {"success": True}\n'
+                "EOF\n"
+                'export HOME="$TMPD" BAK="$TMPD/bak2" STAMP="20261220_165100"\n'
+                "( set -euo pipefail\n"
+                + regen_block
+                + "\n)\n"
+                'test $? -eq 0\n'
+                'test -x "$TMPD/.local/bin/mako-run"\n'
+                'grep -q "fallback-89" "$TMPD/.local/bin/mako-run"\n'
+                'test -f "$TMPD/bak2/manifest.json"\n'
+                'grep -q "mako_wrapper" "$TMPD/bak2/manifest.json"\n'
+                'echo "FALLBACK_GUARD_AND_MANIFEST_OK"\n'
+            )
+            p_fb = subprocess.run([*bash_cmd, "-s"], input=fb_harness.encode("utf-8"), capture_output=True, timeout=15)
+            self.assertEqual(p_fb.returncode, 0, p_fb.stderr.decode("utf-8", errors="replace"))
+            self.assertIn(b"FALLBACK_GUARD_AND_MANIFEST_OK", p_fb.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

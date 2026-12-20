@@ -35,7 +35,7 @@ from typing import Any
 from . import __version__
 from .hardware import HardwareProfile, resolve_hardware_profile
 from .live import DEFAULT_SAMPLE_SEC, parse_sample_seconds, run_live
-from .optimizer import parse_optimize_only, run_optimize
+from .optimizer import VALID_OPTIMIZE_COMPONENTS, parse_optimize_only, run_optimize
 from .provisioner import parse_setup_only, run_setup
 from .updater import _extract_ge_token, _norm_ver, apply_updates
 
@@ -1955,7 +1955,7 @@ def _fetch_one_repo(key: str, repo: str, label: str, timeout: float) -> tuple[st
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         tag = payload.get("tag_name", "")
-        clean = re.sub(r"^(plugin-|render-|v)", "", tag)
+        clean = re.sub(r"^(?:plugin-|render-)?v?", "", tag)
         return key, {
             "label": label,
             "repo": repo,
@@ -2766,7 +2766,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     _add_ssh_args(p_opt)
     p_opt.add_argument("--dry-run", action="store_true", help="Preview planned file optimizations without writing any changes")
-    p_opt.add_argument("--only", help="Comma-separated subset of targets: mako-profiles,games,launch-options")
+    p_opt.add_argument("--only", help=f"Comma-separated subset of targets: {','.join(VALID_OPTIMIZE_COMPONENTS)}")
     p_opt.add_argument("--list-backups", action="store_true", help="List available backup snapshots under ~/.local/share/steamos-tune/backups/")
     p_opt.add_argument("--rollback", metavar="BACKUP_ID", help="Restore files from a backup snapshot ID (or `latest`)")
     p_opt.add_argument("--json", dest="as_json", action="store_true", help="Output optimization or backup report as JSON")

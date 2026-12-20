@@ -40,7 +40,14 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .hardware import HardwareProfile
 
-VALID_OPTIMIZE_COMPONENTS = ("mako-profiles", "games", "launch-options")
+VALID_OPTIMIZE_COMPONENTS = (
+    "mako-profiles",
+    "games",
+    "launch-options",
+    "heroic",
+    "optiscaler-logs",
+)
+OPTIMIZE_CATEGORIES = VALID_OPTIMIZE_COMPONENTS
 
 ANTICHEAT_MARKERS = (
     "easyanticheat",
@@ -121,6 +128,14 @@ def _hw_attr(hw: Any, key: str, default: Any = None) -> Any:
     if isinstance(hw, dict):
         return hw.get(key, default)
     return getattr(hw, key, default)
+
+
+def _is_handheld_or_low_tdp_apu(hw: Any) -> bool:
+    """Return True for handhelds or <=20 W shared-TDP APUs (protects desktop dGPUs from preset downgrades)."""
+    if bool(_hw_attr(hw, "is_handheld", False)) or _hw_attr(hw, "form_factor") == "handheld":
+        return True
+    tdp = _hw_attr(hw, "shared_apu_tdp_w")
+    return isinstance(tdp, (int, float)) and tdp <= 20
 
 
 def parse_optimize_only(only: str | None) -> set[str]:
@@ -315,17 +330,17 @@ def tune_sekiro_graphics_xml_bytes(raw: bytes, hw: Any) -> tuple[bytes, list[str
 
 
 def tune_witcher3_dx12_settings(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Tune The Witcher 3 `dx12user.settings` according to HardwareProfile."""
+    """Tune The Witcher 3 `dx12user.settings` according to HardwareProfile (and clear hidden LimitFPS caps)."""
     out = text
     changes: list[str] = []
-    desired_pairs: list[tuple[str, set[str], str]] = []
+    desired_pairs: list[tuple[str, set[str] | None, str]] = [("LimitFPS", None, "0")]
     if _hw_attr(hw, "flag_ray_tracing", False):
         desired_pairs.append(("EnableRT", {"true", "1"}, "false"))
     if _hw_attr(hw, "flag_high_presets_in_heavy_games", False):
         desired_pairs.extend([
             ("HairWorksLevel", {"1", "2", "3"}, "0"),
             ("VSync", {"true", "1"}, "false"),
-            ("MotionBlurIntensity", None, "0"),  # type: ignore[arg-type]
+            ("MotionBlurIntensity", None, "0"),
         ])
 
     for key, trigger_set, desired in desired_pairs:
@@ -423,15 +438,105 @@ def tune_oblivion_engine_ini(text: str, hw: Any) -> tuple[str, list[str]]:
     return rendered, changes
 
 
+_OBLIVION_GUS_SECTIONS = (
+    "/script/altar.altargameusersetting",
+    "/script/engine.gameusersettings",
+)
+
+
+def tune_oblivion_game_user_settings_ini(text: str, hw: Any) -> tuple[str, list[str]]:
+    """Clear hidden in-game FPS cap and double V-Sync in Oblivion Remastered `GameUserSettings.ini`."""
+    del hw
+    eol = "\r\n" if "\r\n" in text else "\n"
+    had_nl = text.endswith("\n") or not text
+    lines = [ln.rstrip("\r") for ln in text.split("\n")]
+    if text.endswith("\n") and lines and lines[-1] == "":
+        lines.pop()
+
+    seen_frl = False
+    seen_vsync = False
+    changes: list[str] = []
+    sec = ""
+    sec_bounds: dict[str, tuple[int, int]] = {}
+    cur_sec_start: int | None = None
+    out: list[str] = []
+
+    for ln in lines:
+        m_sec = re.match(r"^\s*\[([^\]]+)\]\s*$", ln)
+        if m_sec:
+            if sec in _OBLIVION_GUS_SECTIONS and cur_sec_start is not None:
+                sec_bounds[sec] = (cur_sec_start, len(out))
+            sec = m_sec.group(1).strip().lower()
+            cur_sec_start = len(out) if sec in _OBLIVION_GUS_SECTIONS else None
+            out.append(ln)
+            continue
+
+        if sec in _OBLIVION_GUS_SECTIONS and "=" in ln and not ln.lstrip().startswith((";", "#")):
+            k_raw, v_raw = ln.split("=", 1)
+            k = k_raw.strip()
+            v = v_raw.strip()
+            if k.lower() == "frameratelimit":
+                seen_frl = True
+                try:
+                    is_zero = float(v) == 0.0
+                except ValueError:
+                    is_zero = False
+                if not is_zero:
+                    out.append("FrameRateLimit=0.000000")
+                    changes.append(f"Oblivion GameUserSettings.ini `FrameRateLimit`: `{v}` -> `0.000000`")
+                else:
+                    out.append(ln)
+                continue
+            if k.lower() == "busevsync":
+                seen_vsync = True
+                if v.lower() != "false":
+                    out.append("bUseVSync=False")
+                    changes.append(f"Oblivion GameUserSettings.ini `bUseVSync`: `{v}` -> `False`")
+                else:
+                    out.append(ln)
+                continue
+        out.append(ln)
+
+    if sec in _OBLIVION_GUS_SECTIONS and cur_sec_start is not None:
+        sec_bounds[sec] = (cur_sec_start, len(out))
+
+    missing: list[tuple[str, str]] = []
+    if not seen_vsync:
+        missing.append(("bUseVSync", "False"))
+    if not seen_frl:
+        missing.append(("FrameRateLimit", "0.000000"))
+
+    if missing:
+        add_lines = [f"{dk}={dv}" for dk, dv in missing]
+        for dk, dv in missing:
+            changes.append(f"Oblivion GameUserSettings.ini `{dk}`: set `{dv}`")
+        target_sec = next((s for s in _OBLIVION_GUS_SECTIONS if s in sec_bounds), None)
+        if target_sec is not None:
+            s_start, s_end = sec_bounds[target_sec]
+            insert_at = s_end
+            while insert_at > s_start + 1 and not out[insert_at - 1].strip():
+                insert_at -= 1
+            out[insert_at:insert_at] = add_lines
+        else:
+            if out and out[-1].strip():
+                out.append("")
+            out.append("[/Script/Altar.AltarGameUserSetting]")
+            out.extend(add_lines)
+
+    if not changes:
+        return text, []
+    return eol.join(out) + (eol if had_nl else ""), changes
+
+
 def tune_gow_settings_ini(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Tune God of War `settings.ini` (disable NVIDIA LatencyStats on AMD + double VSync)."""
+    """Tune God of War `settings.ini` (disable NVIDIA LatencyStats on AMD + double VSync + hidden FPSLimit)."""
     out = text
     changes: list[str] = []
-    rules: list[tuple[str, str]] = [("Vsync", "Off"), ("TripleBuffering", "Off")]
+    rules: list[tuple[str, str]] = [("Vsync", "Off"), ("TripleBuffering", "Off"), ("FPSLimit", "Off")]
     if _hw_attr(hw, "gpu_vendor") != "nvidia":
         rules.insert(0, ("LatencyStats", "Off"))
     for key, target in rules:
-        pat = re.compile(rf"(?m)^({re.escape(key)}=)([^\s;\r\n]+)")
+        pat = re.compile(rf"(?im)^({re.escape(key)}=)([^\s;\r\n]+)")
         m = pat.search(out)
         if m and m.group(2).strip().lower() != target.lower():
             old_v = m.group(2).strip()
@@ -527,36 +632,371 @@ def tune_ninesols_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
     return eol.join(out) + (eol if had_nl else ""), changes
 
 
+_CYBERPUNK_HANDHELD_TARGETS: tuple[tuple[str, Any, int | None], ...] = (
+    ("FSR4", "Balanced", 3),
+    ("Anisotropy", 8, None),
+    ("ShadowMeshQuality", "Low", None),
+    ("VolumetricCloudsQuality", "Off", None),
+    ("MaxDynamicDecals", "Low", None),
+    ("ScreenSpaceReflectionsQuality", "Off", None),
+    ("SubsurfaceScatteringQuality", "Low", None),
+    ("MirrorQuality", "Low", None),
+    ("LODPreset", "Low", None),
+    ("MotionBlur", "Off", None),
+    ("HDDMode2", "Off", None),
+    ("RyzenSMTUtilization", "On", None),
+    ("FSR_AntiLag2Mode", "Disabled", None),
+)
+
+
+def _detect_json_indent(text: str, default: int = 4) -> int:
+    for ln in text.splitlines():
+        m = re.match(r"^( +)\"", ln)
+        if m:
+            width = len(m.group(1))
+            if width in (2, 4):
+                return width
+            break
+    return default
+
+
+def tune_cyberpunk_user_settings_json(text: str, hw: Any) -> tuple[str, list[str]]:
+    """
+    Tune Cyberpunk 2077 `UserSettings.json` for handhelds / <=20 W shared-TDP APUs,
+    synchronizing both `value` and `index` (`values.index(want)`, or `index=3` for dynamic `FSR4`).
+    Leaves desktop / high-TDP dGPU rigs untouched.
+    """
+    if not _is_handheld_or_low_tdp_apu(hw):
+        return text, []
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return text, []
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
+        return text, []
+
+    eol = "\r\n" if "\r\n" in text else "\n"
+    had_nl = text.endswith("\n")
+    indent = _detect_json_indent(text, default=4)
+    target_map = {name: (want, fb_idx) for name, want, fb_idx in _CYBERPUNK_HANDHELD_TARGETS}
+    changes: list[str] = []
+
+    for grp in doc["data"]:
+        if not isinstance(grp, dict) or not isinstance(grp.get("options"), list):
+            continue
+        for opt in grp["options"]:
+            if not isinstance(opt, dict):
+                continue
+            name = opt.get("name")
+            if name not in target_map:
+                continue
+            want_val, fallback_idx = target_map[name]
+            vals = opt.get("values")
+            if isinstance(vals, list) and vals:
+                matched_idx: int | None = None
+                for i, item in enumerate(vals):
+                    if item == want_val and type(item) is type(want_val):
+                        matched_idx = i
+                        break
+                if matched_idx is None:
+                    for i, item in enumerate(vals):
+                        if str(item).lower() == str(want_val).lower():
+                            matched_idx = i
+                            break
+                if matched_idx is None:
+                    continue
+                desired_val = vals[matched_idx]
+                desired_idx: int | None = matched_idx
+            else:
+                desired_val = want_val
+                desired_idx = fallback_idx
+
+            cur_val = opt.get("value")
+            cur_idx = opt.get("index")
+            val_diff = (cur_val != desired_val) or (type(cur_val) is not type(desired_val))
+            idx_diff = (desired_idx is not None) and (cur_idx != desired_idx)
+            if val_diff or idx_diff:
+                opt["value"] = desired_val
+                if desired_idx is not None:
+                    opt["index"] = desired_idx
+                    changes.append(
+                        f"Cyberpunk 2077 `{name}`: `{cur_val}` (idx {cur_idx}) -> `{desired_val}` (idx {desired_idx})"
+                    )
+                else:
+                    changes.append(f"Cyberpunk 2077 `{name}`: `{cur_val}` -> `{desired_val}`")
+
+    if not changes:
+        return text, []
+    rendered = json.dumps(doc, indent=indent)
+    if eol == "\r\n":
+        rendered = rendered.replace("\n", "\r\n")
+    if had_nl:
+        rendered += eol
+    return rendered, changes
+
+
+_RAW_TOK_RE = re.compile(r"""(?:[^\s"']+|"[^"]*"|'[^']*')+""")
+_KNOWN_LAUNCH_WRAPPERS = frozenset({"lsfg", "mako-run", "mangohud", "gamescope", "gamemoderun"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_SHORT_ARG_OPTS = frozenset({"a", "u", "C", "S"})
+_ENV_REQ_LONG_OPTS = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
+_ENV_OPT_SIG_LONG_OPTS = frozenset({"--default-signal", "--ignore-signal", "--block-signal"})
+
+
+def _unquote_tok(raw_tok: str) -> str:
+    try:
+        parts = shlex.split(raw_tok, posix=True)
+        return parts[0] if parts else raw_tok
+    except ValueError:
+        return raw_tok.strip('"').strip("'")
+
+
+def tune_heroic_game_config_json(text: str) -> tuple[str, list[str]]:
+    """Disable `verboseLogs` and strip leftover `-benchmark` / `--launcher-skip` flags in Heroic `GamesConfig/*.json`."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return text, []
+    if not isinstance(doc, dict):
+        return text, []
+
+    eol = "\r\n" if "\r\n" in text else "\n"
+    had_nl = text.endswith("\n")
+    indent = _detect_json_indent(text, default=2)
+    changes: list[str] = []
+
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for k, v in doc.items():
+        if isinstance(v, dict) and any(
+            fld in v for fld in ("wineVersion", "verboseLogs", "launcherArgs", "targetExe", "winePrefix")
+        ):
+            label = os.path.basename(str(v.get("targetExe") or v.get("winePrefix") or k).rstrip("/\\")) or str(k)
+            entries.append((label, v))
+    if not entries and any(fld in doc for fld in ("wineVersion", "verboseLogs", "launcherArgs")):
+        entries.append(("game", doc))
+
+    for label, entry in entries:
+        if entry.get("verboseLogs") is True:
+            entry["verboseLogs"] = False
+            changes.append(f"Heroic `{label}`: `verboseLogs` `true` -> `false`")
+        la = entry.get("launcherArgs")
+        if isinstance(la, str) and la.strip():
+            kept: list[str] = []
+            removed: list[str] = []
+            for rtok in _RAW_TOK_RE.findall(la.strip()):
+                utok = _unquote_tok(rtok)
+                if utok in ("-benchmark", "--launcher-skip"):
+                    removed.append(utok)
+                else:
+                    kept.append(rtok)
+            if removed:
+                entry["launcherArgs"] = " ".join(kept)
+                changes.append(f"Heroic `{label}`: `launcherArgs` removed `{', '.join(removed)}`")
+
+    if not changes:
+        return text, []
+    rendered = json.dumps(doc, indent=indent)
+    if eol == "\r\n":
+        rendered = rendered.replace("\n", "\r\n")
+    if had_nl:
+        rendered += eol
+    return rendered, changes
+
+
+def _is_verbose_optiscaler_loglevel(val: str) -> bool:
+    low = val.strip().lower()
+    if low in ("0", "1", "2", "auto", "trace", "debug", "info"):
+        return True
+    try:
+        return int(low) <= 2
+    except ValueError:
+        return False
+
+
+def tune_optiscaler_ini_hygiene_bytes(raw: bytes) -> tuple[bytes, list[str]]:
+    """
+    Quiet verbose disk logging and debug watermark in active `OptiScaler.ini` files:
+      - When `LogToFile=true` or `LogLevel` is `0`/`1`/`2`/`auto`, sets `LogToFile=false`
+        and `LogLevel=3` (Warning-only -- NEVER `LogLevel=0`!).
+      - Sets `Fsr4EnableWatermark=false` if `true`.
+      - Strictly preserves original CRLF vs LF line endings.
+    """
+    eol = "\r\n" if b"\r\n" in raw else "\n"
+    text = raw.decode("utf-8", errors="surrogateescape")
+    had_nl = text.endswith("\n")
+    lines = [ln.rstrip("\r") for ln in text.split("\n")]
+    if had_nl and lines and lines[-1] == "":
+        lines.pop()
+
+    # First pass: inspect current LogToFile / LogLevel / Fsr4EnableWatermark values
+    cur_ltf: str | None = None
+    cur_ll: str | None = None
+    for ln in lines:
+        s = ln.lstrip()
+        if not s or s.startswith((";", "#", "[")):
+            continue
+        m = re.match(r"^([A-Za-z0-9_]+)\s*=\s*([^\r\n;#]*)", s)
+        if not m:
+            continue
+        key_low, val = m.group(1).lower(), m.group(2).strip()
+        if key_low == "logfile" or key_low == "logtofile":
+            if key_low == "logtofile":
+                cur_ltf = val
+        elif key_low == "loglevel":
+            cur_ll = val
+
+    needs_log_hygiene = (cur_ltf is not None and cur_ltf.lower() == "true") or (
+        cur_ll is not None and _is_verbose_optiscaler_loglevel(cur_ll)
+    )
+
+    changes: list[str] = []
+    out: list[str] = []
+    for ln in lines:
+        m = re.match(r"^(\s*)(LogToFile|LogLevel|Fsr4EnableWatermark)(\s*=\s*)([^\r\n;#]*)(.*)$", ln, re.I)
+        if not m:
+            out.append(ln)
+            continue
+        lead, key_raw, eq, val_raw, comment = m.groups()
+        key_low = key_raw.lower()
+        cur_v = val_raw.strip()
+        if key_low == "logtofile" and needs_log_hygiene and cur_v.lower() != "false":
+            trail = (" " + comment.lstrip()) if comment.strip() else ""
+            out.append(f"{lead}LogToFile{eq}false{trail}")
+            changes.append(f"OptiScaler `LogToFile`: `{cur_v}` -> `false`")
+            continue
+        if key_low == "loglevel" and needs_log_hygiene and _is_verbose_optiscaler_loglevel(cur_v):
+            trail = (" " + comment.lstrip()) if comment.strip() else ""
+            out.append(f"{lead}LogLevel{eq}3{trail}")
+            changes.append(f"OptiScaler `LogLevel`: `{cur_v}` -> `3`")
+            continue
+        if key_low == "fsr4enablewatermark" and cur_v.lower() == "true":
+            trail = (" " + comment.lstrip()) if comment.strip() else ""
+            out.append(f"{lead}Fsr4EnableWatermark{eq}false{trail}")
+            changes.append(f"OptiScaler `Fsr4EnableWatermark`: `{cur_v}` -> `false`")
+            continue
+        out.append(ln)
+
+    if not changes:
+        return raw, []
+    rendered = eol.join(out) + (eol if had_nl else "")
+    return rendered.encode("utf-8", errors="surrogateescape"), changes
+
+
 def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
-    """Remove legacy `~/lsfg`, `DISABLE_LSFG`, and leftover benchmark flags from Steam LaunchOptions."""
+    """
+    Clean Steam LaunchOptions:
+      - Removes legacy `~/lsfg`, `DISABLE_LSFG`, `LSFG_*`, and leftover `-benchmark` / `--launcher-skip` flags.
+      - Hoists misplaced `VAR=val` assignments appearing *after* wrappers (`mako-run`, `mangohud`,
+        `gamescope`, `gamemoderun`, `lsfg`) and before `%command%` when not preceded by GNU `env`,
+        preventing exit-127 launch failures.
+    """
     if not lo or not lo.strip():
         return lo, []
 
-    tokens = lo.strip().split()
+    tokens = _RAW_TOK_RE.findall(lo.strip())
     kept: list[str] = []
     removed: list[str] = []
 
-    for tok in tokens:
-        low = tok.lower()
+    for rtok in tokens:
+        utok = _unquote_tok(rtok)
+        low = utok.lower()
         if (
-            tok in ("~/lsfg", "$HOME/lsfg")
+            utok in ("~/lsfg", "$HOME/lsfg")
             or low.endswith("/lsfg")
             or low.startswith("disable_lsfg=")
             or low.startswith("lsfg_")
-            or tok in ("-benchmark", "--launcher-skip")
+            or utok in ("-benchmark", "--launcher-skip")
         ):
-            removed.append(tok)
+            removed.append(rtok)
         else:
-            kept.append(tok)
+            kept.append(rtok)
 
-    if not removed:
+    first_wrapper_idx: int | None = None
+    first_wrapper_tok: str | None = None
+    in_env_cmd = False
+    env_opts_open = False
+    env_expect_arg: str | None = None
+    hoist_indices: list[int] = []
+    hoisted_names: list[str] = []
+
+    for idx, rtok in enumerate(kept):
+        utok = _unquote_tok(rtok)
+        if utok == "%command%":
+            break
+        if in_env_cmd and env_expect_arg == "req":
+            env_expect_arg = None
+            continue
+        if in_env_cmd and env_expect_arg == "sig":
+            env_expect_arg = None
+            if re.fullmatch(r"[A-Z0-9_,]+", utok):
+                continue
+
+        base = os.path.basename(utok.replace("\\", "/")).lower()
+        if base == "env":
+            in_env_cmd = True
+            env_opts_open = True
+            env_expect_arg = None
+            continue
+
+        if in_env_cmd and env_opts_open and utok.startswith("-"):
+            if utok == "--":
+                env_opts_open = False
+                continue
+            if utok == "-":
+                continue
+            if utok.startswith("--"):
+                if "=" in utok:
+                    continue
+                if utok in _ENV_REQ_LONG_OPTS:
+                    env_expect_arg = "req"
+                elif utok in _ENV_OPT_SIG_LONG_OPTS:
+                    env_expect_arg = "sig"
+                continue
+            for c_idx, ch in enumerate(utok[1:]):
+                if ch in _ENV_SHORT_ARG_OPTS:
+                    if c_idx == len(utok) - 2:
+                        env_expect_arg = "req"
+                    break
+            continue
+
+        if _ENV_ASSIGN_RE.match(utok):
+            if in_env_cmd:
+                env_opts_open = False
+            elif first_wrapper_idx is not None:
+                hoist_indices.append(idx)
+                hoisted_names.append(utok.split("=", 1)[0] + "=...")
+            continue
+
+        in_env_cmd = False
+        env_opts_open = False
+        env_expect_arg = None
+        if base in _KNOWN_LAUNCH_WRAPPERS and first_wrapper_idx is None:
+            first_wrapper_idx = idx
+            first_wrapper_tok = rtok
+
+    if hoist_indices and first_wrapper_idx is not None:
+        hoist_set = set(hoist_indices)
+        hoisted_toks = [kept[i] for i in hoist_indices]
+        kept = (
+            kept[:first_wrapper_idx]
+            + hoisted_toks
+            + [kept[i] for i in range(first_wrapper_idx, len(kept)) if i not in hoist_set]
+        )
+
+    if not removed and not hoist_indices:
         return lo, []
 
     if kept == ["%command%"]:
         cleaned = ""
     else:
         cleaned = " ".join(kept)
-    return cleaned, [f"removed `{', '.join(removed)}`"]
+
+    notes: list[str] = []
+    if removed:
+        notes.append(f"removed `{', '.join(removed)}`")
+    if hoisted_names and first_wrapper_tok:
+        notes.append(f"hoisted `{', '.join(hoisted_names)}` before `{first_wrapper_tok}`")
+    return cleaned, ["; ".join(notes)]
 
 
 def tune_localconfig_vdf(text: str) -> tuple[str, list[str]]:
@@ -646,6 +1086,98 @@ def _discover_steam_libraries(home: Path) -> list[Path]:
         if (mp / "steamapps").is_dir() and mp not in libs:
             libs.append(mp)
     return libs
+
+
+def _discover_cyberpunk_user_settings(home: Path, steam_libs: list[Path]) -> list[Path]:
+    rel_cp = "drive_c/users/steamuser/AppData/Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json"
+    raw_cands: list[Path] = [
+        home / "Games/Heroic/Prefixes/default/Cyberpunk 2077/pfx" / rel_cp,
+        home / "Games/Heroic/Prefixes/default/Cyberpunk 2077" / rel_cp,
+    ]
+    for pat in (
+        str(home / "Games/Heroic/Prefixes/*/Cyberpunk 2077*/pfx/drive_c/users/*/AppData/Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json"),
+        str(home / "Games/Heroic/Prefixes/*/Cyberpunk 2077*/drive_c/users/*/AppData/Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json"),
+    ):
+        for hit in sorted(glob.glob(pat)):
+            raw_cands.append(Path(hit))
+    for lib in steam_libs:
+        raw_cands.append(lib / "steamapps/compatdata/1091500/pfx" / rel_cp)
+
+    found: list[Path] = []
+    seen_real: set[Path] = set()
+    for cand in raw_cands:
+        if cand.is_file():
+            real_p = cand.resolve()
+            if real_p not in seen_real:
+                seen_real.add(real_p)
+                found.append(cand)
+    return found
+
+
+_PRUNE_OPTISCALER_DIRS = frozenset({
+    "prefixes",
+    "compatdata",
+    "dosdevices",
+    "drive_c",
+    "helixsr-scaler-backup",
+    "easyanticheat",
+    "battleye",
+    "gameguard",
+})
+
+
+def _discover_active_optiscaler_inis(home: Path, steam_libs: list[Path]) -> list[Path]:
+    """
+    Locate active game `OptiScaler.ini` files under Steam `steamapps/common` and
+    `~/Games/Heroic/<game>`, explicitly skipping `HelixSR-Scaler-backup/`,
+    `~/Games/Heroic/` root orphans, Wine prefixes/`dosdevices`, and anti-cheat games.
+    """
+    heroic_root = home / "Games/Heroic"
+    heroic_root_real = heroic_root.resolve() if heroic_root.is_dir() else None
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for r in [*(lib / "steamapps/common" for lib in steam_libs), heroic_root]:
+        if r.is_dir():
+            rr = r.resolve()
+            if rr not in seen_roots:
+                seen_roots.add(rr)
+                roots.append(r)
+
+    found: list[Path] = []
+    seen_files: set[Path] = set()
+    for root in roots:
+        root_parts = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            dp = Path(dirpath)
+            depth = len(dp.parts) - root_parts
+            if depth >= 6:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not d.startswith(".") and d.lower() not in _PRUNE_OPTISCALER_DIRS
+                )
+            if heroic_root_real is not None and dp.resolve() == heroic_root_real:
+                continue
+            for fn in sorted(filenames):
+                if fn.lower() != "optiscaler.ini":
+                    continue
+                ini_p = dp / fn
+                if not ini_p.is_file():
+                    continue
+                if "helixsr-scaler-backup" in str(ini_p).lower() or is_anticheat_path(ini_p):
+                    continue
+                if any(
+                    (dp / ac).is_dir() or (dp.parent / ac).is_dir()
+                    for ac in ("EasyAntiCheat", "BattlEye", "GameGuard")
+                ):
+                    continue
+                real_ini = ini_p.resolve()
+                if real_ini not in seen_files:
+                    seen_files.add(real_ini)
+                    found.append(ini_p)
+    return found
 
 
 def execute_local_list_backups(home_dir: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
@@ -847,7 +1379,7 @@ def execute_local_optimize(
             if diffs:
                 pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
-        # Oblivion Remastered (UE5 Engine.ini)
+        # Oblivion Remastered (UE5 Engine.ini + GameUserSettings.ini)
         for rel_ob in (
             "drive_c/users/steamuser/Documents/My Games/Oblivion Remastered/Saved/Config/Windows/Engine.ini",
             "drive_c/users/steamuser/AppData/Local/OblivionRemastered/Saved/Config/Windows/Engine.ini",
@@ -857,6 +1389,25 @@ def execute_local_optimize(
                 new_txt, diffs = tune_oblivion_engine_ini(txt, hw)
                 if diffs:
                     pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+
+        for rel_gus in (
+            "drive_c/users/steamuser/Documents/My Games/Oblivion Remastered/Saved/Config/Windows/GameUserSettings.ini",
+            "drive_c/users/steamuser/AppData/Local/OblivionRemastered/Saved/Config/Windows/GameUserSettings.ini",
+        ):
+            for p in find_compat("2623190", rel_gus):
+                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_oblivion_game_user_settings_ini(txt, hw)
+                if diffs:
+                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+
+        # Cyberpunk 2077 (`UserSettings.json` - handheld / <=20 W APU profiles only)
+        for cp_p in _discover_cyberpunk_user_settings(home, steam_libs):
+            if is_anticheat_path(cp_p):
+                continue
+            txt = cp_p.read_bytes().decode("utf-8", errors="surrogateescape")
+            new_txt, diffs = tune_cyberpunk_user_settings_json(txt, hw)
+            if diffs:
+                pending_writes.append((cp_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # God of War
         for lib in steam_libs:
@@ -907,6 +1458,34 @@ def execute_local_optimize(
                     )
                 else:
                     pending_writes.append((vp, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "launch-options"))
+
+    # 4. Heroic game configs (`GamesConfig/*.json`: verboseLogs=False, strip -benchmark / --launcher-skip)
+    if "heroic" in selected:
+        seen_hcfg: set[Path] = set()
+        for hpat in (
+            str(home / ".var/app/com.heroicgameslauncher.hgl/config/heroic/GamesConfig/*.json"),
+            str(home / ".config/heroic/GamesConfig/*.json"),
+        ):
+            for hp_str in sorted(glob.glob(hpat)):
+                hp = Path(hp_str)
+                if not hp.is_file() or hp.name.lower() == "default.json":
+                    continue
+                real_hp = hp.resolve()
+                if real_hp in seen_hcfg:
+                    continue
+                seen_hcfg.add(real_hp)
+                txt = hp.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_heroic_game_config_json(txt)
+                if diffs:
+                    pending_writes.append((hp, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "heroic"))
+
+    # 5. Active OptiScaler.ini log & watermark hygiene (skips HelixSR-Scaler-backup/ and ~/Games/Heroic/ root)
+    if "optiscaler-logs" in selected:
+        for ini_p in _discover_active_optiscaler_inis(home, steam_libs):
+            raw = ini_p.read_bytes()
+            new_raw, diffs = tune_optiscaler_ini_hygiene_bytes(raw)
+            if diffs:
+                pending_writes.append((ini_p, new_raw, diffs, "optiscaler-logs"))
 
     planned_changes = [
         {"path": str(p), "category": cat, "changes": diffs}
@@ -1146,7 +1725,19 @@ _SCOPE_LABELS: dict[str, str] = {
     "mako-profiles": "MAKO profiles",
     "games": "game configs",
     "launch-options": "launch options",
+    "heroic": "Heroic configs",
+    "optiscaler-logs": "OptiScaler log settings",
 }
+
+
+def format_live_verify_reminder(host: str) -> str:
+    """Return the mandatory post-apply live in-game verification reminder block."""
+    return (
+        "Next step (verify live in-game):\n"
+        f"  Launch each tuned game and run: steamos-tune live {host}\n"
+        "  Confirm real FPS/headroom, MAKO FG active, /dev/ntsync, FSR 4 DLL loaded,\n"
+        "  zero `mangoapp` CPU hog, and no hidden FPS cap -- never assume config edits worked without testing live!"
+    )
 
 
 def format_optimize_report(
@@ -1200,6 +1791,8 @@ def format_optimize_report(
         lines.append(f"Rollback anytime with: steamos-tune optimize {host} --rollback {res['backup_id']}")
         if res.get("mako_validated"):
             lines.append("MAKO validation      : `mako-cli validate` OK")
+        lines.append("")
+        lines.append(format_live_verify_reminder(host))
     return "\n".join(lines)
 
 

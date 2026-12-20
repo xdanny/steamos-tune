@@ -222,6 +222,44 @@ class TestProvisionerSetup(unittest.TestCase):
         p_root = subprocess.run([*bash_cmd, "-n"], input=m_root.group(1).encode("utf-8"), capture_output=True)
         self.assertEqual(p_root.returncode, 0, p_root.stderr.decode("utf-8", errors="replace"))
 
+    def test_setup_regenerates_drifted_mako_run_and_prints_live_verify_reminder(self) -> None:
+        drifted = {
+            "system": {"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002", "gpu_pci_device": "0x1435"},
+            "tuning": {
+                "sched_ext_state": "enabled",
+                "sched_ext_ops": "lavd_1.1.3",
+                "sysctl": {"vm.swappiness": "10", "vm.compaction_proactiveness": "0", "vm.page_lock_unfairness": "1"},
+            },
+            "decky": {"service_active": True, "binary_present": True, "version": "v4.0.0", "plugins": [{"dir": "Mako", "version": "5.8.0"}]},
+            "mako": {
+                "installed": True,
+                "plugin_version": "5.8.0",
+                "renderer_version": "5.8.0",
+                "shaders_state": "ready",
+                "flatpak_branches": ["25.08"],
+                "mako_run": {"present": True, "older_by_sec": 99999.0, "wrapper_format": "88", "expected_wrapper_format": "89"},
+            },
+            "proton": {},
+            "flatpak": {},
+            "games": {},
+        }
+        hw = resolve_hardware_profile(drifted["system"])
+        plan = provisioner.build_setup_plan(drifted, hw, _upstream_fixture(), only="mako")
+        self.assertTrue(plan["regenerate_mako_run"])
+        self.assertEqual(plan["root_steps"], [])
+
+        buf = io.StringIO()
+        fake_proc = mock.MagicMock(returncode=0)
+        with mock.patch("shutil.which", return_value="/usr/bin/ssh"):
+            with mock.patch("subprocess.run", return_value=fake_proc):
+                with mock.patch("sys.stdout", buf):
+                    rc = provisioner.run_setup(
+                        "deck@host", "/tmp/k", None, None, 10, drifted, hw, _upstream_fixture(), only="mako", dry_run=False
+                    )
+        self.assertEqual(rc, 0)
+        self.assertIn("Next step (verify live in-game):", buf.getvalue())
+        self.assertIn("steamos-tune live deck@host", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

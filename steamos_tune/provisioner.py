@@ -26,6 +26,7 @@ from .updater import (
     _bash_helix_root_block,
     _bash_helix_user_block,
     _bash_mako_refresh_flatpak_block,
+    _bash_mako_regenerate_wrapper_block,
     _bash_mako_root_block,
     _bash_mako_user_block,
     _bash_optiscaler_repair_block,
@@ -33,8 +34,10 @@ from .updater import (
     _bash_sync_heroic_proton_block,
     _bash_sysctl_root_block,
     _extract_ge_token,
+    _mako_run_needs_regen,
     _norm_ver,
     _ssh_base_cmd,
+    format_live_verify_reminder,
     is_anticheat_game_path,
 )
 
@@ -78,6 +81,7 @@ def build_setup_plan(
         "install_mako_version": None,
         "prepare_mako_shaders": False,
         "refresh_mako_flatpak": False,
+        "regenerate_mako_run": False,
         "install_helix_mgr_version": None,
         "remove_conflict_plugins": [],
         "ge_proton_target": None,
@@ -117,7 +121,7 @@ def build_setup_plan(
     # 2. MAKO 3-layer stack (Decky plugin + native Renderer + Flatpak VulkanLayer + FG shaders)
     mako = data.get("mako", {})
     if "mako" in selected:
-        latest_m = (upstream.get("mako") or {}).get("version")
+        latest_m = re.sub(r"^(?:plugin-|render-)?v*", "", (upstream.get("mako") or {}).get("version") or "") or None
         cur_p = (mako.get("plugin_version") or "").lstrip("v")
         cur_r = (mako.get("renderer_version") or "").lstrip("v")
         needs_mako = (
@@ -129,9 +133,10 @@ def build_setup_plan(
         )
         if needs_mako and latest_m:
             plan["install_mako_version"] = latest_m
+            plan["regenerate_mako_run"] = True
             action_verb = "Update" if mako.get("installed") else "Install"
             plan["user_steps"].append(
-                f"{action_verb} MAKO Renderer v{latest_m} + Flatpak VulkanLayer + pre-compile FG shaders + validate"
+                f"{action_verb} MAKO Renderer v{latest_m} + Flatpak VulkanLayer + pre-compile FG shaders + regenerate `~/.local/bin/mako-run` + validate"
             )
             plan["root_steps"].append(f"{action_verb} MAKO Decky plugin (v{latest_m})")
             plan["restart_decky"] = True
@@ -145,6 +150,10 @@ def build_setup_plan(
             if heroic_rt and heroic_rt not in (mako.get("flatpak_branches") or []):
                 plan["refresh_mako_flatpak"] = True
                 plan["user_steps"].append(f"Install/refresh MAKO Flatpak VulkanLayer for runtime `{heroic_rt}`")
+                mako_sub_work = True
+            if _mako_run_needs_regen(mako):
+                plan["regenerate_mako_run"] = True
+                plan["user_steps"].append("Regenerate `~/.local/bin/mako-run` launch wrapper via MAKO `ConfigurationService`")
                 mako_sub_work = True
             if not mako_sub_work:
                 plan["already_configured"].append(f"MAKO 3-layer stack synced at v{cur_r or cur_p} (shaders=ready)")
@@ -310,14 +319,16 @@ def _build_setup_user_script(plan: dict[str, Any]) -> str:
     if plan.get("set_default_proton_tool"):
         lines += _bash_set_default_proton_block(plan["set_default_proton_tool"], command_name="setup")
 
-    # 3. MAKO user-space renderer + Flatpak + shaders
+    # 3. MAKO user-space renderer + Flatpak + shaders + mako-run wrapper
     if plan.get("install_mako_version"):
-        lines += _bash_mako_user_block(plan["install_mako_version"])
+        lines += _bash_mako_user_block(plan["install_mako_version"], command_name="setup")
     else:
         if plan.get("prepare_mako_shaders"):
             lines.append('"$HOME/.local/share/mako-render/bin/mako-cli" prepare-mako-fg || true')
         if plan.get("refresh_mako_flatpak"):
             lines += _bash_mako_refresh_flatpak_block()
+        if plan.get("regenerate_mako_run"):
+            lines += _bash_mako_regenerate_wrapper_block(prefer_staged=False, command_name="setup")
 
     # 4. Stage HelixSR Manager zip
     if plan.get("install_helix_mgr_version"):
@@ -498,11 +509,13 @@ def run_setup(
 
     if not plan["root_steps"]:
         print("\nTurnkey setup completed cleanly (no sudo/root changes required)!")
+        print("\n" + format_live_verify_reminder(host))
         return 0
 
     if skip_root:
         print("\n[--no-root] Skipped root step. Run manually on the device anytime:")
         print("  bash ~/.local/share/steamos-tune/setup_root.sh")
+        print("\n" + format_live_verify_reminder(host))
         return 0
 
     print("\nRunning root setup via interactive SSH (enter your Deck sudo password when prompted)...")
@@ -514,4 +527,5 @@ def run_setup(
         return rproc.returncode
 
     print("\nTurnkey setup completed cleanly!")
+    print("\n" + format_live_verify_reminder(host))
     return 0

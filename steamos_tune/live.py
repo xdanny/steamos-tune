@@ -64,7 +64,7 @@ GAME_HELPER_EXES = frozenset({
     "regedit.exe", "mscorsvw.exe", "ngen.exe", "iexplore.exe", "msiexec.exe",
     "dllhost.exe", "winedbg.exe", "unitycrashhandler32.exe", "unitycrashhandler64.exe",
     "steamerrorreporter.exe", "steamerrorreporter64.exe", "crashreportclient.exe",
-    "socialclubhelper.exe", "rockstarservice.exe", "launcherpatcher.exe",
+    "socialclubhelper.exe", "rockstarservice.exe", "launcher.exe", "launcherpatcher.exe",
     "epicwebhelper.exe", "eosoverlayrenderer-win64-shipping.exe",
     "qtwebengineprocess.exe", "cefsharp.browsersubprocess.exe", "easyanticheat.exe",
     "easyanticheat_eos.exe", "start_protected_game.exe",
@@ -77,7 +77,7 @@ NATIVE_WRAPPER_COMMS = frozenset({
     "gamescopereaper", "mangoapp", "mangohud", "gamemoderun", "gamemoded", "mako-run",
     "lsfg", "timeout", "sleep", "cat", "tee", "xdg-dbus-proxy", "gameoverlayui",
     "zenity", "umu-run", "heroic", "legendary", "gogdl", "nile", "flatpak",
-    "flatpak-session-helper", "bwrap-wrapper", "capsule-capture-libs",
+    "flatpak-session-helper", "bwrap-wrapper", "capsule-capture-libs", "timidity",
 })
 
 NATIVE_WRAPPER_PREFIXES = (
@@ -1104,7 +1104,7 @@ def classify_live_verdict(data: dict[str, Any] | None) -> dict[str, str]:
     thr_str = f"busiest game thread {_fmt(thread, '%', 1)}"
 
     if (cap_below_panel and not gpu_pegged and not cpu_pegged) or (cap_set and headroom):
-        panel = f" < {_fmt(hz)} Hz panel" if hz else ""
+        panel = f" < {_fmt(hz)} Hz panel" if (cap_below_panel and hz) else ""
         return {"verdict": "CAP-LIMITED", "reason": f"Gamescope FPS limit {_fmt(cap)}{panel}; {gpu_str}, {thr_str}."}
     if cpu_pegged:
         return {"verdict": "CPU-BOUND", "reason": f"Game thread pegged: {thr_str} ({game.get('busiest_thread') or 'unknown'}) while {gpu_str}."}
