@@ -358,21 +358,35 @@ def parse_binary_shortcuts_appids(raw: bytes) -> set[str]:
     return appids
 
 
+def _canonical_entry_path(p: Path) -> Path:
+    """
+    Canonicalize parent directory symlinks (e.g. `~/.steam/root` -> `~/.local/share/Steam`)
+    while preserving the final path component verbatim so symlink entries remain distinct
+    from their backing target directories.
+    """
+    abs_p = Path(os.path.abspath(str(p)))
+    try:
+        real_parent = Path(os.path.realpath(str(abs_p.parent)))
+    except OSError:
+        real_parent = abs_p.parent
+    return real_parent / abs_p.name
+
+
 def _resolve_symlink_chain_targets(entry: Path, max_hops: int = 16) -> tuple[set[Path], set[Path]]:
     """
     Follow a symlink chain step-by-step (plus final `os.path.realpath`), returning
-    `(logical_hop_paths, resolved_paths)` for every intermediate and final target.
+    `(canonical_hop_paths, resolved_paths)` for every intermediate and final target.
     """
-    hop_logical: set[Path] = set()
+    hop_canonical: set[Path] = set()
     resolved_set: set[Path] = set()
     if not os.path.islink(entry):
-        return hop_logical, resolved_set
+        return hop_canonical, resolved_set
     try:
         resolved_set.add(Path(os.path.realpath(str(entry))))
         resolved_set.add(entry.resolve(strict=False))
     except OSError:
         pass
-    cur = Path(os.path.abspath(str(entry)))
+    cur = _canonical_entry_path(entry)
     for _ in range(max_hops):
         if not os.path.islink(cur):
             try:
@@ -391,16 +405,16 @@ def _resolve_symlink_chain_targets(entry: Path, max_hops: int = 16) -> tuple[set
             if os.path.isabs(raw_link)
             else Path(os.path.normpath(os.path.join(str(cur.parent), raw_link)))
         )
-        nxt_abs = Path(os.path.abspath(str(nxt)))
-        if nxt_abs in hop_logical:
+        nxt_canon = _canonical_entry_path(nxt)
+        if nxt_canon in hop_canonical:
             break
-        hop_logical.add(nxt_abs)
+        hop_canonical.add(nxt_canon)
         try:
-            resolved_set.add(nxt_abs.resolve(strict=False))
+            resolved_set.add(nxt_canon.resolve(strict=False))
         except OSError:
             pass
-        cur = nxt_abs
-    return hop_logical, resolved_set
+        cur = nxt_canon
+    return hop_canonical, resolved_set
 
 
 def _discover_steam_roots_and_libraries(
@@ -893,6 +907,7 @@ def execute_local_clean(
         ref_names, ref_paths = _collect_referenced_protons(home, steam_roots)
         running_cmdlines = _collect_running_cmdlines()
         ref_paths_resolved = {p.resolve(strict=False) for p in ref_paths}
+        ref_paths_canonical = {_canonical_entry_path(p) for p in ref_paths}
 
         store_dirs: list[tuple[str, Path]] = []
         seen_stores: set[Path] = set()
@@ -908,17 +923,17 @@ def execute_local_clean(
         protected_backing_hops: dict[Path, list[tuple[Path, str]]] = {}
 
         def _record_protected_symlink_targets(alias_entry: Path) -> None:
-            alias_abs = Path(os.path.abspath(str(alias_entry)))
+            alias_key = _canonical_entry_path(alias_entry)
             alias_disp = _shorten_home(alias_entry, home)
             hops, reals = _resolve_symlink_chain_targets(alias_entry)
             for hp in hops:
                 lst_h = protected_backing_hops.setdefault(hp, [])
-                if all(sa != alias_abs for sa, _ in lst_h):
-                    lst_h.append((alias_abs, alias_disp))
+                if all(sk != alias_key for sk, _ in lst_h):
+                    lst_h.append((alias_key, alias_disp))
             for rp in reals:
                 lst_r = protected_backing_real.setdefault(rp, [])
-                if all(sa != alias_abs for sa, _ in lst_r):
-                    lst_r.append((alias_abs, alias_disp))
+                if all(sk != alias_key for sk, _ in lst_r):
+                    lst_r.append((alias_key, alias_disp))
 
         for store_label, sdir in store_dirs:
             if not os.path.isdir(sdir):
@@ -944,11 +959,19 @@ def execute_local_clean(
                 if "proton" not in entry.name.lower():
                     if os.path.islink(entry):
                         alias_ids = _normalize_proton_token(entry.name)
+                        entry_key = _canonical_entry_path(entry)
                         if (
                             (alias_ids & ref_names)
                             or (entry in ref_paths)
+                            or (entry_key in ref_paths_canonical)
                             or ("latest" in entry.name.lower())
-                            or (running_cmdlines and str(entry).lower() in running_cmdlines)
+                            or (
+                                running_cmdlines
+                                and (
+                                    str(entry).lower() in running_cmdlines
+                                    or str(entry_key).lower() in running_cmdlines
+                                )
+                            )
                         ):
                             _record_protected_symlink_targets(entry)
                     continue
@@ -968,7 +991,7 @@ def execute_local_clean(
         direct_reasons_map: dict[Path, list[str]] = {}
         for store_label, _sdir, proton_entries, best_ge_ver in valid_stores:
             for entry in proton_entries:
-                entry_abs = Path(os.path.abspath(str(entry)))
+                entry_key = _canonical_entry_path(entry)
                 entry_real = entry.resolve(strict=False)
                 reasons: list[str] = []
                 if "latest" in entry.name.lower():
@@ -980,29 +1003,31 @@ def execute_local_clean(
                 if (
                     (own_ids & ref_names)
                     or (entry in ref_paths)
+                    or (entry_key in ref_paths_canonical)
                     or (not os.path.islink(entry) and entry_real in ref_paths_resolved)
                 ):
                     reasons.append("referenced by Steam/Heroic config")
                 if running_cmdlines and (
                     str(entry).lower() in running_cmdlines
+                    or str(entry_key).lower() in running_cmdlines
                     or (not os.path.islink(entry) and str(entry_real).lower() in running_cmdlines)
                 ):
                     reasons.append("active in running process")
 
-                direct_reasons_map[entry_abs] = reasons
+                direct_reasons_map[entry_key] = reasons
                 if reasons and os.path.islink(entry):
                     _record_protected_symlink_targets(entry)
 
         # Pass 2: Finalize protection (direct reasons + backing targets of any protected symlink alias)
         for store_label, sdir, proton_entries, _best_ge_ver in valid_stores:
             for entry in proton_entries:
-                entry_abs = Path(os.path.abspath(str(entry)))
+                entry_key = _canonical_entry_path(entry)
                 entry_real = entry.resolve(strict=False)
-                reasons = list(direct_reasons_map.get(entry_abs) or [])
-                alias_candidates: list[tuple[Path, str]] = list(protected_backing_hops.get(entry_abs) or [])
+                reasons = list(direct_reasons_map.get(entry_key) or [])
+                alias_candidates: list[tuple[Path, str]] = list(protected_backing_hops.get(entry_key) or [])
                 if not os.path.islink(entry):
                     alias_candidates.extend(protected_backing_real.get(entry_real) or [])
-                alias_disp = next((disp for (src_abs, disp) in alias_candidates if src_abs != entry_abs), None)
+                alias_disp = next((disp for (src_key, disp) in alias_candidates if src_key != entry_key), None)
                 if alias_disp:
                     reasons.append(f"backing target of protected alias `{alias_disp}`")
 

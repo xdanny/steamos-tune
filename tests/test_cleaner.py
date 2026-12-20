@@ -402,6 +402,50 @@ class TestCleanerFilesystemSafety(unittest.TestCase):
             self.assertTrue((heroic_same_name_link / "proton").is_file())
             self.assertTrue(steam_newest.is_dir())
 
+    def test_parent_symlink_alias_steam_root_intermediate_proton_hop_protected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            real_steam = home / ".local/share/Steam"
+            steam_ct = real_steam / "compatibilitytools.d"
+            heroic_pt = home / ".var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton"
+            steam_newest = steam_ct / "GE-Proton11-19"
+            steam_backed = steam_ct / "GE-Proton10-1"
+            steam_unused = steam_ct / "GE-Proton9-20"
+            for d in (steam_newest, steam_backed, steam_unused):
+                d.mkdir(parents=True)
+                (d / "proton").write_bytes(b"P" * 1024)
+            heroic_pt.mkdir(parents=True)
+
+            # Reproduce SteamOS `~/.steam/root -> ~/.local/share/Steam` parent directory symlink!
+            dot_steam = home / ".steam"
+            dot_steam.mkdir(parents=True)
+            steam_root_alias = dot_steam / "root"
+            proton_middle = steam_ct / "Proton-middle"
+            heroic_latest = heroic_pt / "GE-Proton-latest"
+            try:
+                steam_root_alias.symlink_to(real_steam, target_is_directory=True)
+                proton_middle.symlink_to("GE-Proton10-1", target_is_directory=True)
+                # `GE-Proton-latest` points through the `~/.steam/root/...` parent symlink to `Proton-middle`!
+                heroic_latest.symlink_to(
+                    steam_root_alias / "compatibilitytools.d/Proton-middle",
+                    target_is_directory=True,
+                )
+            except OSError as exc:
+                self.skipTest(f"OS symlink privilege unavailable: {exc}")
+
+            res = cleaner.execute_local_clean(
+                only="protons", apply=True, home_dir=home, steam_running=False, run_flatpak=False
+            )
+            self.assertEqual(res["errors"], [])
+            # Only unreferenced `GE-Proton9-20` is deleted; `GE-Proton-latest`, `Proton-middle`, AND `GE-Proton10-1` ALL survive!
+            self.assertFalse(steam_unused.exists())
+            self.assertEqual(res["categories"]["protons"]["item_count"], 1)
+            self.assertTrue(os.path.islink(heroic_latest))
+            self.assertTrue(os.path.islink(proton_middle))
+            self.assertTrue(steam_backed.is_dir())
+            self.assertTrue((heroic_latest / "proton").is_file())
+            self.assertTrue(steam_newest.is_dir())
+
     def test_existing_empty_unmounted_mountpoint_dir_preserves_offline_library_shadercaches(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
