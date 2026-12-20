@@ -735,7 +735,6 @@ def tune_cyberpunk_user_settings_json(text: str, hw: Any) -> tuple[str, list[str
     return rendered, changes
 
 
-_RAW_TOK_RE = re.compile(r"""(?:[^\s"']+|"[^"]*"|'[^']*')+""")
 _KNOWN_LAUNCH_WRAPPERS = frozenset({"lsfg", "mako-run", "mangohud", "gamescope", "gamemoderun"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_SHORT_ARG_OPTS = frozenset({"a", "u", "C", "S"})
@@ -750,6 +749,56 @@ _GAMESCOPE_ARG_OPTS = frozenset({
     "--prefer-vk-device", "--orientation", "--display-index", "--reshade-effect",
     "--reshade-technique-idx",
 })
+
+
+def _split_raw_shell_tokens(text: str) -> list[str] | None:
+    """
+    Split a POSIX shell string into raw whitespace-delimited words while preserving
+    original quoting and backslash escapes verbatim. Returns `None` on unmatched
+    quotes or a trailing dangling escape outside single quotes.
+    """
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        quote: str | None = None
+        while i < n:
+            ch = text[i]
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                i += 1
+            elif quote == '"':
+                if ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                elif ch == '"':
+                    quote = None
+                    i += 1
+                else:
+                    i += 1
+            else:
+                if ch.isspace():
+                    break
+                if ch in ("'", '"'):
+                    quote = ch
+                    i += 1
+                elif ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                else:
+                    i += 1
+        if quote is not None:
+            return None
+        tokens.append(text[start:i])
+    return tokens
 
 
 def _unquote_tok(raw_tok: str) -> str:
@@ -790,17 +839,19 @@ def tune_heroic_game_config_json(text: str) -> tuple[str, list[str]]:
             changes.append(f"Heroic `{label}`: `verboseLogs` `true` -> `false`")
         la = entry.get("launcherArgs")
         if isinstance(la, str) and la.strip():
-            kept: list[str] = []
-            removed: list[str] = []
-            for rtok in _RAW_TOK_RE.findall(la.strip()):
-                utok = _unquote_tok(rtok)
-                if utok in ("-benchmark", "--launcher-skip"):
-                    removed.append(utok)
-                else:
-                    kept.append(rtok)
-            if removed:
-                entry["launcherArgs"] = " ".join(kept)
-                changes.append(f"Heroic `{label}`: `launcherArgs` removed `{', '.join(removed)}`")
+            la_toks = _split_raw_shell_tokens(la.strip())
+            if la_toks:
+                kept: list[str] = []
+                removed: list[str] = []
+                for rtok in la_toks:
+                    utok = _unquote_tok(rtok)
+                    if utok in ("-benchmark", "--launcher-skip"):
+                        removed.append(utok)
+                    else:
+                        kept.append(rtok)
+                if removed:
+                    entry["launcherArgs"] = " ".join(kept)
+                    changes.append(f"Heroic `{label}`: `launcherArgs` removed `{', '.join(removed)}`")
 
     if not changes:
         return text, []
@@ -904,7 +955,9 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
     if not lo or not lo.strip():
         return lo, []
 
-    tokens = _RAW_TOK_RE.findall(lo.strip())
+    tokens = _split_raw_shell_tokens(lo.strip())
+    if not tokens:
+        return lo, []
     cmd_pos = next((i for i, t in enumerate(tokens) if _unquote_tok(t) == "%command%"), None)
     if cmd_pos is not None:
         prefix_toks = tokens[:cmd_pos]

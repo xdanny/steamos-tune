@@ -1873,7 +1873,54 @@ def is_optiscaler_verbose_logging(log_to_file: Any, log_level: Any) -> bool:
         return False
 
 
-_RAW_TOK_RE = re.compile(r"""(?:[^\s"']+|"[^"]*"|'[^']*')+""")
+def _split_raw_shell_tokens(text: str) -> list[str] | None:
+    """
+    Split a POSIX shell string into raw whitespace-delimited words while preserving
+    original quoting and backslash escapes verbatim. Returns `None` on unmatched
+    quotes or a trailing dangling escape outside single quotes.
+    """
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        quote: str | None = None
+        while i < n:
+            ch = text[i]
+            if quote == "'":
+                if ch == "'":
+                    quote = None
+                i += 1
+            elif quote == '"':
+                if ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                elif ch == '"':
+                    quote = None
+                    i += 1
+                else:
+                    i += 1
+            else:
+                if ch.isspace():
+                    break
+                if ch in ("'", '"'):
+                    quote = ch
+                    i += 1
+                elif ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                else:
+                    i += 1
+        if quote is not None:
+            return None
+        tokens.append(text[start:i])
+    return tokens
 
 
 def _unquote_tok(raw_tok: str) -> str:
@@ -1892,7 +1939,9 @@ def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | Non
     """
     if not launch_options or "=" not in launch_options:
         return None
-    raw_toks = _RAW_TOK_RE.findall(launch_options.strip())
+    raw_toks = _split_raw_shell_tokens(launch_options.strip())
+    if not raw_toks:
+        raw_toks = launch_options.split()
 
     seen_wrapper: str | None = None
     in_env_cmd = False

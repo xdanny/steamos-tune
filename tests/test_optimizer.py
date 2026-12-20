@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -202,6 +205,23 @@ class TestOptimizerTransformers(unittest.TestCase):
             optimizer.clean_launch_option_string('gamescope -W 1280 -H 800 -r 90 -- WINEDLLOVERRIDES="dxgi=n,b" %command%')[0],
             'WINEDLLOVERRIDES="dxgi=n,b" gamescope -W 1280 -H 800 -r 90 -- %command%',
         )
+        # Escaped double quotes inside double-quoted values & backslash-escaped spaces must stay intact and pass `bash -n`
+        esc_lo = 'DISABLE_LSFG=1 FOO="a \\" b" mako-run %command%'
+        cleaned_esc, esc_diffs = optimizer.clean_launch_option_string(esc_lo)
+        self.assertEqual(cleaned_esc, 'FOO="a \\" b" mako-run %command%')
+        self.assertEqual(esc_diffs, ["removed `DISABLE_LSFG=1`"])
+        bash_bin = shutil.which("bash") if os.name != "nt" else None
+        if bash_bin:
+            shell_probe = cleaned_esc.replace("%command%", "/bin/true") + "\n"
+            chk = subprocess.run([bash_bin, "-n"], input=shell_probe.encode("utf-8"), capture_output=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr.decode("utf-8", errors="replace"))
+        # Unmatched quotes or trailing dangling backslash return untouched (lossless safety)
+        for malformed in (
+            'DISABLE_LSFG=1 FOO="unterminated mako-run %command%',
+            "DISABLE_LSFG=1 FOO='unterminated mako-run %command%",
+            "DISABLE_LSFG=1 mako-run %command% \\",
+        ):
+            self.assertEqual(optimizer.clean_launch_option_string(malformed), (malformed, []))
 
     def test_cyberpunk_user_settings_handheld_and_asdict_gate_vs_desktop_skip(self) -> None:
         cp_fixture = json.dumps(
