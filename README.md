@@ -12,7 +12,7 @@ Built strictly on the Python 3.9+ standard library + OpenSSH with zero external 
 <p align="center">
   <img src="./demo/out/steamos-tune-demo.webp" alt="steamos-tune Steam Deck OLED turnkey setup and optimization demo" width="900" />
   <br />
-  <a href="./demo/out/steamos-tune-demo.mp4">Watch full 1080p MP4 (3.6 MB)</a> &middot; <a href="./demo/out/steamos-tune-demo.gif">GIF</a> &middot; <a href="./docs/STACK_GUIDE.md">SteamOS Performance Stack Guide</a>
+  <a href="./demo/out/steamos-tune-demo.mp4">Watch full 1080p MP4 (3.6 MB)</a> &middot; <a href="./demo/out/steamos-tune-demo.gif">GIF</a> &middot; <a href="./docs/CLI_TUTORIAL.md">Hands-On CLI Tutorial (with Screenshots)</a> &middot; <a href="./docs/STACK_GUIDE.md">SteamOS Performance Stack Guide</a>
 </p>
 
 ## What This Repo Unlocks for Your Games
@@ -217,9 +217,10 @@ Every mutating command (`setup`, `optimize`, `update`) follows strict safety rul
 - `1` -- One or more `ACTION` items detected during `audit` (version mismatch, inactive Decky service, conflicting wrappers, or upstream update available)
 - `2` -- SSH connection, validation, or remote collection error
 
-## Performance Stack Guide
+## Guides & Tutorials
 
-For a deep technical reference on the stack `steamos-tune` builds and audits -- **MAKO** (3-layer architecture, FG V1.33 `balanced@0.8`, Spectral Edge v2, Anti-Lag, Motion Boost), **HelixSR / HLX FSR 4 Lite** (`OptiScaler.ini`), **Kernel NTSYNC + `GE-Proton11+`**, **`scx_lavd`**, and **VM sysctl** tuning with full Steam Deck OLED benchmarks -- see **[`docs/STACK_GUIDE.md`](./docs/STACK_GUIDE.md)**.
+- **[`docs/CLI_TUTORIAL.md`](./docs/CLI_TUTORIAL.md)** -- Step-by-step hands-on CLI tutorial with real Steam Deck OLED screenshots covering both `steamos-tune` commands and the raw manual SSH commands underneath (SSH setup, audit, Decky/HelixSR/MAKO/GE-Proton/`scx_lavd`/sysctl install, `--preset` & `--game` optimization for all 8 AAA games, mandatory live in-game verification, MAKO FPS overlay vs `mangoapp`, safe storage cleanup, rollback, and troubleshooting).
+- **[`docs/STACK_GUIDE.md`](./docs/STACK_GUIDE.md)** -- Deep technical reference on the stack `steamos-tune` builds and audits (**MAKO** 3-layer architecture & FG V1.33, **HelixSR / HLX FSR 4 Lite**, **Kernel NTSYNC + `GE-Proton11+`**, **`scx_lavd`**, and **VM sysctl** benchmarks).
 
 ## Agent Skill
 
