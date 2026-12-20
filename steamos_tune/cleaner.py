@@ -358,6 +358,51 @@ def parse_binary_shortcuts_appids(raw: bytes) -> set[str]:
     return appids
 
 
+def _resolve_symlink_chain_targets(entry: Path, max_hops: int = 16) -> tuple[set[Path], set[Path]]:
+    """
+    Follow a symlink chain step-by-step (plus final `os.path.realpath`), returning
+    `(logical_hop_paths, resolved_paths)` for every intermediate and final target.
+    """
+    hop_logical: set[Path] = set()
+    resolved_set: set[Path] = set()
+    if not os.path.islink(entry):
+        return hop_logical, resolved_set
+    try:
+        resolved_set.add(Path(os.path.realpath(str(entry))))
+        resolved_set.add(entry.resolve(strict=False))
+    except OSError:
+        pass
+    cur = Path(os.path.abspath(str(entry)))
+    for _ in range(max_hops):
+        if not os.path.islink(cur):
+            try:
+                resolved_set.add(cur.resolve(strict=False))
+            except OSError:
+                pass
+            break
+        try:
+            raw_link = os.readlink(cur)
+        except OSError:
+            break
+        if raw_link.startswith("\\\\?\\"):
+            raw_link = raw_link[4:]
+        nxt = (
+            Path(raw_link)
+            if os.path.isabs(raw_link)
+            else Path(os.path.normpath(os.path.join(str(cur.parent), raw_link)))
+        )
+        nxt_abs = Path(os.path.abspath(str(nxt)))
+        if nxt_abs in hop_logical:
+            break
+        hop_logical.add(nxt_abs)
+        try:
+            resolved_set.add(nxt_abs.resolve(strict=False))
+        except OSError:
+            pass
+        cur = nxt_abs
+    return hop_logical, resolved_set
+
+
 def _discover_steam_roots_and_libraries(
     home: Path,
     scan_system_mounts: bool = True,
@@ -390,14 +435,18 @@ def _discover_steam_roots_and_libraries(
     offline_appids: set[str] = set()
 
     def add_lib(lp: Path) -> None:
-        if lp.is_dir():
+        if (lp / "steamapps").is_dir():
             lr = lp.resolve(strict=False)
             if lr not in seen_libs:
                 seen_libs.add(lr)
                 libs.append(lp)
 
     for sr in steam_roots:
-        add_lib(sr)
+        if sr.is_dir():
+            sr_real = sr.resolve(strict=False)
+            if sr_real not in seen_libs:
+                seen_libs.add(sr_real)
+                libs.append(sr)
         lf_path = sr / "steamapps/libraryfolders.vdf"
         if lf_path.is_file():
             try:
@@ -414,9 +463,15 @@ def _discover_steam_roots_and_libraries(
                     if not isinstance(raw_p, str) or not raw_p.strip():
                         continue
                     lp = Path(raw_p.replace("\\\\", "\\"))
-                    if lp.is_dir():
+                    sapps_dir = lp / "steamapps"
+                    has_sapps = sapps_dir.is_dir()
+                    has_any_acf = has_sapps and bool(glob.glob(str(sapps_dir / "appmanifest_*.acf")))
+                    if has_sapps:
                         add_lib(lp)
-                    else:
+                    # Unmounted external drives often leave an empty mountpoint dir (`lp.is_dir()` True,
+                    # `(lp / "steamapps").is_dir()` False, or an empty stub `steamapps/` with zero `.acf`s):
+                    # retain all `libraryfolders.vdf` AppIDs so internal `shadercache/` is never wiped!
+                    if not has_sapps or (lp.resolve(strict=False) != sr.resolve(strict=False) and not has_any_acf):
                         apps_d = ci.get("apps")
                         if isinstance(apps_d, dict):
                             for aid in apps_d.keys():
@@ -458,15 +513,18 @@ def _normalize_proton_token(name: str) -> set[str]:
     return out
 
 
-def _read_compat_tool_identifiers(pdir: Path) -> set[str]:
+def _read_compat_tool_identifiers(pdir: Path, home_real: Path | None = None) -> set[str]:
     """Extract folder name + internal tool IDs / `display_name` from `compatibilitytool.vdf`."""
     ids = set(_normalize_proton_token(pdir.name))
-    try:
-        ids |= _normalize_proton_token(pdir.resolve(strict=False).name)
-    except OSError:
-        pass
+    if not os.path.islink(pdir):
+        try:
+            ids |= _normalize_proton_token(pdir.resolve(strict=False).name)
+        except OSError:
+            pass
     vdf_p = pdir / "compatibilitytool.vdf"
     if vdf_p.is_file() and not os.path.islink(vdf_p):
+        if home_real is not None and not _is_relative_to(vdf_p.resolve(strict=False), home_real):
+            return ids
         try:
             tree = _parse_text_vdf(vdf_p.read_text(encoding="utf-8", errors="ignore"))
             root = next((v for k, v in tree.items() if k.lower() == "compatibilitytools" and isinstance(v, dict)), {})
@@ -505,9 +563,9 @@ def _collect_referenced_protons(home: Path, steam_roots: list[Path]) -> tuple[se
                             if str(ek).lower() == "name" and isinstance(ev, str) and ev.strip():
                                 ref_names.update(_normalize_proton_token(ev))
             elif kl == "launchoptions" and isinstance(v, str) and v.strip():
-                for m in re.finditer(r"(?:compatibilitytools\.d|tools/proton)/([^/\"'\s]+)", v):
+                for m in re.finditer(r"(?:compatibilitytools\.d|tools/proton)/([^/\"'\s:;]+)", v):
                     ref_names.update(_normalize_proton_token(m.group(1)))
-                for m in re.finditer(r"\b(GE-Proton[A-Za-z0-9._-]+)\b", v, re.I):
+                for m in re.finditer(r"\b([A-Za-z0-9._-]*Proton[A-Za-z0-9._-]*)\b", v, re.I):
                     ref_names.update(_normalize_proton_token(m.group(1)))
             elif isinstance(v, dict):
                 walk_vdf_for_compat(v)
@@ -531,9 +589,9 @@ def _collect_referenced_protons(home: Path, steam_roots: list[Path]) -> tuple[se
             if scp.is_file():
                 try:
                     sc_txt = scp.read_bytes().decode("utf-8", errors="ignore")
-                    for m in re.finditer(r"(?:compatibilitytools\.d|tools/proton)/([^/\"'\s\x00]+)", sc_txt):
+                    for m in re.finditer(r"(?:compatibilitytools\.d|tools/proton)/([^/\"'\s:;\x00]+)", sc_txt):
                         ref_names.update(_normalize_proton_token(m.group(1)))
-                    for m in re.finditer(r"\b(GE-Proton[A-Za-z0-9._-]+)\b", sc_txt, re.I):
+                    for m in re.finditer(r"\b([A-Za-z0-9._-]*Proton[A-Za-z0-9._-]*)\b", sc_txt, re.I):
                         ref_names.update(_normalize_proton_token(m.group(1)))
                 except OSError:
                     pass
@@ -846,7 +904,15 @@ def execute_local_clean(
         ])
 
         valid_stores: list[tuple[str, Path, list[Path], tuple[int, ...] | None]] = []
-        global_latest_targets: set[Path] = set()
+        protected_backing_real: dict[Path, str] = {}
+        protected_backing_hops: dict[Path, str] = {}
+
+        def _record_protected_symlink_targets(alias_entry: Path) -> None:
+            hops, reals = _resolve_symlink_chain_targets(alias_entry)
+            for hp in hops:
+                protected_backing_hops.setdefault(hp, alias_entry.name)
+            for rp in reals:
+                protected_backing_real.setdefault(rp, alias_entry.name)
 
         for store_label, sdir in store_dirs:
             if not os.path.isdir(sdir):
@@ -865,40 +931,73 @@ def execute_local_clean(
             best_ge_ver: tuple[int, ...] | None = None
 
             for entry in sorted(sdir.iterdir(), key=lambda p: p.name):
-                # Only evaluate Proton directories/symlinks (never touch non-Proton tools like Luxtorpeda/STL)
-                if "proton" not in entry.name.lower():
-                    continue
                 if not (os.path.isdir(entry) or os.path.islink(entry)):
+                    continue
+                # Even if a custom symlink alias in compatibilitytools.d lacks "proton" in its own name
+                # (e.g. `cp2077-pin -> GE-Proton10-1`), protect its target when the alias is referenced!
+                if "proton" not in entry.name.lower():
+                    if os.path.islink(entry):
+                        alias_ids = _normalize_proton_token(entry.name)
+                        if (
+                            (alias_ids & ref_names)
+                            or (entry in ref_paths)
+                            or ("latest" in entry.name.lower())
+                            or (running_cmdlines and str(entry).lower() in running_cmdlines)
+                        ):
+                            _record_protected_symlink_targets(entry)
                     continue
                 ok_e, rsn_e = _check_target_containment(entry, sdir, [home_real])
                 if not ok_e:
                     record_skip("protons", entry, 0, rsn_e or "resolved path escapes allowed root")
                     continue
                 proton_entries.append(entry)
-                if "latest" in entry.name.lower():
-                    global_latest_targets.add(entry.resolve(strict=False))
                 ge_v = _extract_ge_version_tuple(entry.name)
                 if ge_v is not None and (best_ge_ver is None or ge_v > best_ge_ver):
                     best_ge_ver = ge_v
 
             valid_stores.append((store_label, sdir, proton_entries, best_ge_ver))
 
-        for store_label, sdir, proton_entries, best_ge_ver in valid_stores:
+        # Pass 1: Determine direct protection reasons for every Proton candidate across all stores
+        # and transitively mark the backing target(s) of EVERY protected symlink alias!
+        direct_reasons_map: dict[Path, list[str]] = {}
+        for store_label, _sdir, proton_entries, best_ge_ver in valid_stores:
             for entry in proton_entries:
+                entry_abs = Path(os.path.abspath(str(entry)))
                 entry_real = entry.resolve(strict=False)
                 reasons: list[str] = []
-                if "latest" in entry.name.lower() or entry_real in global_latest_targets:
+                if "latest" in entry.name.lower():
                     reasons.append("latest Proton alias")
                 ge_v = _extract_ge_version_tuple(entry.name)
                 if ge_v is not None and best_ge_ver is not None and ge_v == best_ge_ver:
                     reasons.append(f"newest installed GE-Proton in {store_label}")
-                tool_ids = _read_compat_tool_identifiers(entry)
-                if (tool_ids & ref_names) or (entry in ref_paths) or (entry_real in ref_paths_resolved):
+                own_ids = _read_compat_tool_identifiers(entry, home_real=home_real)
+                if (
+                    (own_ids & ref_names)
+                    or (entry in ref_paths)
+                    or (not os.path.islink(entry) and entry_real in ref_paths_resolved)
+                ):
                     reasons.append("referenced by Steam/Heroic config")
                 if running_cmdlines and (
-                    str(entry).lower() in running_cmdlines or str(entry_real).lower() in running_cmdlines
+                    str(entry).lower() in running_cmdlines
+                    or (not os.path.islink(entry) and str(entry_real).lower() in running_cmdlines)
                 ):
                     reasons.append("active in running process")
+
+                direct_reasons_map[entry_abs] = reasons
+                if reasons and os.path.islink(entry):
+                    _record_protected_symlink_targets(entry)
+
+        # Pass 2: Finalize protection (direct reasons + backing targets of any protected symlink alias)
+        for store_label, sdir, proton_entries, _best_ge_ver in valid_stores:
+            for entry in proton_entries:
+                entry_abs = Path(os.path.abspath(str(entry)))
+                entry_real = entry.resolve(strict=False)
+                reasons = list(direct_reasons_map.get(entry_abs) or [])
+                alias_src = protected_backing_hops.get(entry_abs) or (
+                    protected_backing_real.get(entry_real) if not os.path.islink(entry) else None
+                )
+                if alias_src and alias_src != entry.name:
+                    reasons.append(f"backing target of protected alias `{alias_src}`")
 
                 if reasons:
                     protected.append({

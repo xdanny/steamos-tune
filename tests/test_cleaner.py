@@ -314,6 +314,103 @@ class TestCleanerFilesystemSafety(unittest.TestCase):
             self.assertTrue(canary.is_file())
             self.assertEqual(canary.read_bytes(), canary_bytes)
 
+    def test_referenced_proton_symlink_alias_protects_backing_target_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            ct_dir = home / ".local/share/Steam/compatibilitytools.d"
+            p_newest = ct_dir / "GE-Proton11-19"
+            p_backed_by_pin = ct_dir / "GE-Proton10-1"
+            p_backed_by_chain = ct_dir / "GE-Proton10-2"
+            p_truly_unused = ct_dir / "GE-Proton9-20"
+            for d in (p_newest, p_backed_by_pin, p_backed_by_chain, p_truly_unused):
+                d.mkdir(parents=True)
+                (d / "proton").write_bytes(b"P" * 1024)
+
+            alias_pinned = ct_dir / "Proton-pinned"
+            alias_mid = ct_dir / "Proton-chain-mid"
+            alias_top = ct_dir / "Proton-chain-top"
+            try:
+                # Relative symlink (`Proton-pinned -> GE-Proton10-1`) + 2-hop symlink chain
+                alias_pinned.symlink_to("GE-Proton10-1", target_is_directory=True)
+                alias_mid.symlink_to("GE-Proton10-2", target_is_directory=True)
+                alias_top.symlink_to("Proton-chain-mid", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"OS symlink privilege unavailable: {exc}")
+
+            # Reference `Proton-pinned` via Steam localconfig.vdf LaunchOptions and `Proton-chain-top` via config.vdf
+            lc_vdf = home / ".local/share/Steam/userdata/12345/config/localconfig.vdf"
+            lc_vdf.parent.mkdir(parents=True)
+            lc_vdf.write_text(
+                '"UserLocalConfigStore"\n{\n  "apps"\n  {\n    "1091500"\n    {\n'
+                '      "LaunchOptions" "STEAM_COMPAT_TOOL_PATHS=/home/deck/.local/share/Steam/compatibilitytools.d/Proton-pinned %command%"\n'
+                "    }\n  }\n}\n",
+                encoding="utf-8",
+            )
+            cfg_vdf = home / ".local/share/Steam/config/config.vdf"
+            cfg_vdf.parent.mkdir(parents=True)
+            cfg_vdf.write_text(
+                '"InstallConfigStore"\n{\n  "CompatToolMapping"\n  {\n    "292030"\n    {\n      "name" "Proton-chain-top"\n    }\n  }\n}\n',
+                encoding="utf-8",
+            )
+
+            res = cleaner.execute_local_clean(
+                only="protons", apply=True, home_dir=home, steam_running=False, run_flatpak=False
+            )
+            self.assertEqual(res["errors"], [])
+            # ONLY truly unreferenced `GE-Proton9-20` is deleted!
+            self.assertFalse(p_truly_unused.exists())
+            self.assertEqual(res["categories"]["protons"]["item_count"], 1)
+
+            # Both symlink aliases AND their resolved backing directories (`GE-Proton10-1`, `GE-Proton10-2`) MUST survive!
+            self.assertTrue(os.path.islink(alias_pinned))
+            self.assertTrue(p_backed_by_pin.is_dir())
+            self.assertTrue((alias_pinned / "proton").is_file())
+            self.assertTrue(os.path.islink(alias_top))
+            self.assertTrue(os.path.islink(alias_mid))
+            self.assertTrue(p_backed_by_chain.is_dir())
+            self.assertTrue(p_newest.is_dir())
+
+    def test_existing_empty_unmounted_mountpoint_dir_preserves_offline_library_shadercaches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            sapps = home / ".local/share/Steam/steamapps"
+            sapps.mkdir(parents=True)
+
+            # 1. Existing empty mountpoint directory (`lp.is_dir()` is True, `(lp / "steamapps").is_dir()` is False!)
+            empty_sd_mount = home / "mnt/sd_mount"
+            empty_sd_mount.mkdir(parents=True)
+
+            # 2. Existing mountpoint with empty stub `steamapps/` dir (`has_sapps` True, zero `appmanifest_*.acf` files)
+            stub_usb_mount = home / "mnt/usb_mount"
+            (stub_usb_mount / "steamapps").mkdir(parents=True)
+
+            sd_path_vdf = str(empty_sd_mount).replace("\\", "\\\\")
+            usb_path_vdf = str(stub_usb_mount).replace("\\", "\\\\")
+            (sapps / "libraryfolders.vdf").write_text(
+                '"libraryfolders"\n{\n'
+                f'  "1"\n  {{\n    "path" "{sd_path_vdf}"\n    "apps"\n    {{\n      "999111" "40000"\n    }}\n  }}\n'
+                f'  "2"\n  {{\n    "path" "{usb_path_vdf}"\n    "apps"\n    {{\n      "999222" "50000"\n    }}\n  }}\n'
+                "}\n",
+                encoding="utf-8",
+            )
+
+            sc_sd = sapps / "shadercache/999111"
+            sc_usb = sapps / "shadercache/999222"
+            sc_orphan = sapps / "shadercache/999333"
+            for sc in (sc_sd, sc_usb, sc_orphan):
+                sc.mkdir(parents=True)
+                (sc / "cache.foz").write_bytes(b"C" * 2048)
+
+            res = cleaner.execute_local_clean(
+                only="caches", apply=True, home_dir=home, steam_running=False, run_flatpak=False
+            )
+            self.assertEqual(res["errors"], [])
+            # Offline mountpoint shadercaches MUST be preserved; only truly orphaned 999333 is deleted!
+            self.assertTrue(sc_sd.is_dir())
+            self.assertTrue(sc_usb.is_dir())
+            self.assertFalse(sc_orphan.exists())
+            self.assertEqual(res["categories"]["caches"]["item_count"], 1)
+
     def test_format_clean_report_no_color_and_preserves_only_flag_in_apply_hint(self) -> None:
         fake_res = {
             "dry_run": True,
