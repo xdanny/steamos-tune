@@ -63,27 +63,36 @@ VALID_OPTIMIZE_PRESETS = (
 DEFAULT_OPTIMIZE_PRESET = "balanced"
 
 _CANONICAL_GAME_ALIASES: dict[str, tuple[str, ...]] = {
-    "cyberpunk": ("cyberpunk", "cyberpunk 2077", "cyberpunk2077", "cp2077", "1091500"),
-    "rdr2": ("rdr2", "red dead", "red dead redemption 2", "reddeadredemption2", "1174180"),
-    "witcher3": ("witcher3", "witcher 3", "the witcher 3", "witcher", "292030"),
+    "cyberpunk": ("cyberpunk 2077", "cyberpunk2077", "cp2077", "1091500"),
+    "rdr2": ("rdr2", "red dead redemption 2", "reddeadredemption2", "1174180"),
+    "witcher3": ("witcher3", "witcher 3", "the witcher 3", "292030"),
     "gow": ("gow", "god of war", "godofwar", "1593500"),
     "tsushima": ("tsushima", "ghost of tsushima", "ghostoftsushima", "got", "2215430"),
-    "oblivion": ("oblivion", "oblivion remastered", "oblivionremastered", "2623190"),
+    "oblivion": ("oblivion remastered", "oblivionremastered", "2623190"),
     "gtav": (
         "gtav",
         "gta v",
         "gta5",
         "gta 5",
-        "gta",
         "grand theft auto v",
-        "grand theft auto",
         "gtav enhanced",
+        "gta5 enhanced",
         "gta5_enhanced",
         "3240220",
-        "271590",
     ),
     "sekiro": ("sekiro", "sekiro shadows die twice", "814380"),
     "ninesols": ("ninesols", "nine sols", "1809540"),
+}
+
+_BROAD_FRANCHISE_EXPANSIONS: dict[str, tuple[str, ...]] = {
+    "gta": ("gta", "grand theft auto"),
+}
+
+STEAM_APPID_TO_CANONICAL_NAMES: dict[str, tuple[str, ...]] = {
+    alias: aliases
+    for aliases in _CANONICAL_GAME_ALIASES.values()
+    for alias in aliases
+    if alias.isdigit()
 }
 
 ANTICHEAT_MARKERS = (
@@ -227,24 +236,51 @@ def parse_game_filter(game_filter: list[str] | tuple[str, ...] | str | None) -> 
     return out
 
 
-def _expand_filter_token(tok: str) -> tuple[str, ...]:
+def _expand_filter_token(tok: str) -> tuple[tuple[str, ...], bool]:
+    """
+    Expand a user `--game` token. Returns `(terms, strict_boundary)`:
+      - `strict_boundary=True` when `tok` names a specific canonical title/AppID
+        (e.g. `witcher3`, `gtav`, `3240220`, `rdr2`, `gow`) so expanded aliases
+        match on whole-word boundaries and never spill into sibling franchise titles.
+      - `strict_boundary=False` for broad/substring queries (e.g. `witcher`, `gta`, `cyber`).
+    """
     tok_low = tok.strip().lower()
     tok_compact = re.sub(r"[^a-z0-9]+", "", tok_low)
     for aliases in _CANONICAL_GAME_ALIASES.values():
         for al in aliases:
             if tok_low == al or (tok_compact and tok_compact == re.sub(r"[^a-z0-9]+", "", al)):
-                return aliases
-    return (tok_low,)
+                return aliases, True
+    if tok_low in _BROAD_FRANCHISE_EXPANSIONS:
+        return _BROAD_FRANCHISE_EXPANSIONS[tok_low], False
+    return (tok_low,), False
 
 
-def _text_matches_term(hay_low: str, hay_compact: str, term: str) -> bool:
+def _text_matches_term(
+    hay_low: str,
+    hay_words: str,
+    hay_compact: str,
+    term: str,
+    strict_boundary: bool,
+) -> bool:
     if not term:
         return False
     if term.isdigit():
         return re.search(rf"(?<![0-9]){re.escape(term)}(?![0-9])", hay_low) is not None
+    term_words = re.sub(r"[^a-z0-9]+", " ", term.lower()).strip()
+    if strict_boundary:
+        if not term_words:
+            return False
+        if term_words in ("god of war", "godofwar"):
+            return (
+                re.search(rf"(?<![a-z0-9]){re.escape(term_words)}(?![a-z0-9])(?!\s*ragnar)", hay_words)
+                is not None
+            )
+        return re.search(rf"(?<![a-z0-9]){re.escape(term_words)}(?![a-z0-9])", hay_words) is not None
+    if term == "gta":
+        return re.search(r"(?<![a-z0-9])gta(?:[0-9v]|(?![a-z0-9]))", hay_low) is not None
     if len(term) <= 3:
         return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", hay_low) is not None
-    if term in hay_low:
+    if term in hay_low or (term_words and term_words in hay_words):
         return True
     term_compact = re.sub(r"[^a-z0-9]+", "", term)
     return bool(len(term_compact) >= 4 and term_compact in hay_compact)
@@ -261,10 +297,12 @@ def matches_game_filter(target: str | tuple[str, ...] | list[str], filters: list
     else:
         hay = str(target)
     hay_low = hay.lower()
+    hay_words = re.sub(r"[^a-z0-9]+", " ", hay_low).strip()
     hay_compact = re.sub(r"[^a-z0-9]+", "", hay_low)
     for flt in filters:
-        for term in _expand_filter_token(flt):
-            if _text_matches_term(hay_low, hay_compact, term):
+        terms, strict_boundary = _expand_filter_token(flt)
+        for term in terms:
+            if _text_matches_term(hay_low, hay_words, hay_compact, term, strict_boundary=strict_boundary):
                 return True
     return False
 
@@ -1579,6 +1617,7 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
 def tune_localconfig_vdf(
     text: str,
     game_filters: list[str] | None = None,
+    appid_names: dict[str, str] | None = None,
 ) -> tuple[str, list[str]]:
     """Clean stale `~/lsfg`, `DISABLE_LSFG`, and `-benchmark` tokens across `localconfig.vdf`."""
     filters = parse_game_filter(game_filters) if game_filters else []
@@ -1610,9 +1649,16 @@ def tune_localconfig_vdf(
         m_kv = re.match(r'^(\s*"LaunchOptions"\s+")((?:\\.|[^"\\])*)("\s*)$', ln)
         if m_kv:
             appid = stack[-1] if stack else "app"
-            if filters and not matches_game_filter(str(appid or ""), filters):
-                out.append(ln)
-                continue
+            if filters:
+                appid_str = str(appid or "")
+                appid_tokens: list[str] = [appid_str]
+                if appid_str in STEAM_APPID_TO_CANONICAL_NAMES:
+                    appid_tokens.extend(STEAM_APPID_TO_CANONICAL_NAMES[appid_str])
+                if appid_names and appid_str in appid_names:
+                    appid_tokens.append(appid_names[appid_str])
+                if not matches_game_filter(appid_tokens, filters):
+                    out.append(ln)
+                    continue
             raw_val = m_kv.group(2)
             unesc = raw_val.replace('\\"', '"').replace("\\\\", "\\")
             cleaned, diffs = clean_launch_option_string(unesc)
@@ -1645,6 +1691,30 @@ def _is_proc_running(exact_name: str) -> bool:
         return p.returncode == 0
     except Exception:
         return False
+
+
+def _discover_steam_appid_names(steam_libs: list[Path]) -> dict[str, str]:
+    """Read installed Steam `appmanifest_<appid>.acf` titles (1-level glob; never traverses `compatdata`)."""
+    names: dict[str, str] = {}
+    for lib in steam_libs:
+        for acf_str in sorted(glob.glob(str(lib / "steamapps/appmanifest_*.acf"))):
+            acf_p = Path(acf_str)
+            m_id = re.match(r"^appmanifest_(\d+)\.acf$", acf_p.name, re.I)
+            if not m_id or not acf_p.is_file():
+                continue
+            appid = m_id.group(1)
+            if appid in names:
+                continue
+            try:
+                txt = acf_p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            m_name = re.search(r'(?m)^\s*"name"\s+"((?:\\.|[^"\\])+)"', txt)
+            m_dir = re.search(r'(?m)^\s*"installdir"\s+"((?:\\.|[^"\\])+)"', txt)
+            parts = [m.group(1) for m in (m_name, m_dir) if m]
+            if parts:
+                names[appid] = " ".join(parts)
+    return names
 
 
 def _discover_steam_libraries(home: Path) -> list[Path]:
@@ -2093,12 +2163,13 @@ def execute_local_optimize(
     # 3. Steam LaunchOptions hygiene (`userdata/*/config/localconfig.vdf` - guarded against running Steam!)
     if "launch-options" in selected:
         steam_root = steam_libs[0]
+        appid_names = _discover_steam_appid_names(steam_libs) if filters else None
         for vdf_str in sorted(glob.glob(str(steam_root / "userdata/*/config/localconfig.vdf"))):
             vp = Path(vdf_str)
             if not vp.is_file():
                 continue
             txt = vp.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_localconfig_vdf(txt, game_filters=filters)
+            new_txt, diffs = tune_localconfig_vdf(txt, game_filters=filters, appid_names=appid_names)
             if diffs:
                 if st_active:
                     record_skip(

@@ -873,7 +873,47 @@ class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
         self.assertTrue(optimizer.matches_game_filter("GodOfWar/OptiScaler.ini", ["gow"]))
         self.assertFalse(optimizer.matches_game_filter("Glasgow Simulator", ["gow"]))
         self.assertTrue(optimizer.matches_game_filter("gtav", ["gta"]))
+        self.assertTrue(optimizer.matches_game_filter("Grand Theft Auto V Enhanced", ["gta"]))
+        self.assertTrue(optimizer.matches_game_filter("Grand Theft Auto IV", ["gta"]))
         self.assertFalse(optimizer.matches_game_filter("Logtable Viewer", ["gta"]))
+
+        # Codex P2 regression: exact game/AppID selectors must NEVER spill into sibling franchise titles!
+        self.assertFalse(optimizer.matches_game_filter("The Witcher 2", ["witcher3"]))
+        self.assertFalse(optimizer.matches_game_filter("The Witcher 2", ["292030"]))
+        self.assertTrue(optimizer.matches_game_filter("The Witcher 3", ["witcher3"]))
+        self.assertTrue(optimizer.matches_game_filter("The Witcher 2", ["witcher"]))
+        self.assertTrue(optimizer.matches_game_filter("witcher3", ["witcher"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto IV", ["3240220"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto IV", ["gtav"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto VI", ["gtav"]))
+        self.assertFalse(optimizer.matches_game_filter("Grand Theft Auto VI", ["3240220"]))
+        self.assertFalse(optimizer.matches_game_filter("Red Dead Redemption", ["rdr2"]))
+        self.assertFalse(optimizer.matches_game_filter("Red Dead Redemption", ["1174180"]))
+        self.assertFalse(optimizer.matches_game_filter("God of War Ragnarok", ["gow"]))
+        self.assertFalse(optimizer.matches_game_filter("God of War Ragnarok", ["1593500"]))
+        self.assertFalse(optimizer.matches_game_filter("VA-11 Hall-A: Cyberpunk Bartender Action", ["1091500"]))
+        self.assertFalse(optimizer.matches_game_filter("VA-11 Hall-A: Cyberpunk Bartender Action", ["cp2077"]))
+
+        # Codex P2 regression: localconfig.vdf resolves AppID 1091500 to canonical Cyberpunk 2077 names
+        # (and installed appmanifest_<appid>.acf titles) so `--game cyber` and `--game 2077` match!
+        cp_vdf = (
+            '"apps"\n{\n'
+            '"1091500"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n'
+            '"1086940"\n{\n"LaunchOptions" "~/lsfg %command%"\n}\n'
+            '}\n'
+        )
+        for sub_flt in (["cyber"], ["2077"], ["cyberpunk"], ["cp2077"], ["1091500"]):
+            v_out, v_chg = optimizer.tune_localconfig_vdf(cp_vdf, game_filters=sub_flt)
+            self.assertEqual(len(v_chg), 1, f"Expected 1091500 match for {sub_flt}")
+            self.assertIn('"1091500"\n{\n"LaunchOptions" ""\n}', v_out)
+            self.assertIn('"1086940"\n{\n"LaunchOptions" "~/lsfg %command%"\n}', v_out)
+        self.assertEqual(optimizer.tune_localconfig_vdf(cp_vdf, game_filters=["rdr2"])[1], [])
+        v_acf_out, v_acf_chg = optimizer.tune_localconfig_vdf(
+            cp_vdf, game_filters=["baldur"], appid_names={"1086940": "Baldur's Gate 3"}
+        )
+        self.assertEqual(len(v_acf_chg), 1)
+        self.assertIn('"1086940"\n{\n"LaunchOptions" ""\n}', v_acf_out)
+        self.assertIn('"1091500"\n{\n"LaunchOptions" "~/lsfg %command%"\n}', v_acf_out)
 
         hw = resolve_hardware_profile({"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002"})
         with tempfile.TemporaryDirectory() as td:
@@ -979,6 +1019,21 @@ class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
             self.assertEqual(gta_p.read_bytes(), orig_gta)
             self.assertEqual(gta_opti.read_bytes(), orig_opti)
             self.assertEqual(vdf_p.read_bytes(), orig_vdf)
+
+            # Verify installed appmanifest_<appid>.acf title resolution in execute_local_optimize
+            acf_p = home / ".local/share/Steam/steamapps/appmanifest_814380.acf"
+            acf_p.write_text('"AppState"\n{\n\t"appid"\t"814380"\n\t"name"\t"Sekiro: Shadows Die Twice"\n}\n', encoding="utf-8")
+            res_acf = optimizer.execute_local_optimize(
+                hw,
+                only="launch-options",
+                home_dir=home,
+                dry_run=True,
+                wineserver_running=False,
+                steam_running=False,
+                game_filter=["shadows"],
+            )
+            self.assertEqual(len(res_acf["changes"]), 1)
+            self.assertIn("Steam app `814380`", res_acf["changes"][0]["changes"][0])
 
 
 if __name__ == "__main__":
