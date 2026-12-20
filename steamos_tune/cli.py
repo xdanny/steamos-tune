@@ -1068,6 +1068,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             older_by = round(cfg_mtime - mr_mtime, 1) if cfg_mtime is not None else 0.0
             mako_run_info = {
                 "present": True,
+                "path": "~/.local/bin/mako-run",
                 "mtime": round(mr_mtime, 1),
                 "plugin_config_path": str(cfg_py).replace(str(HOME) + "/", "~/") if cfg_py else None,
                 "plugin_config_mtime": round(cfg_mtime, 1) if cfg_mtime is not None else None,
@@ -1339,8 +1340,11 @@ if "mako_val" in probes:
     mako_validate = {"ok": rc == 0, "output": (out or err).strip()[:200]}
 
 mako_plugin_ver = next((p["version"] for p in plugins if p["dir"].lower() == "mako"), None)
+mako_installed = bool(mako_active or mako_plugin_ver)
+if mako_installed and mako_run_info is None:
+    mako_run_info = {"present": False, "path": "~/.local/bin/mako-run"}
 data["mako"] = {
-    "installed": bool(mako_active or mako_plugin_ver),
+    "installed": mako_installed,
     "plugin_version": mako_plugin_ver,
     "renderer_version": (mako_active or {}).get("version"),
     "renderer_owner": (mako_active or {}).get("owner"),
@@ -1869,6 +1873,17 @@ def is_optiscaler_verbose_logging(log_to_file: Any, log_level: Any) -> bool:
         return False
 
 
+_RAW_TOK_RE = re.compile(r"""(?:[^\s"']+|"[^"]*"|'[^']*')+""")
+
+
+def _unquote_tok(raw_tok: str) -> str:
+    try:
+        parts = shlex.split(raw_tok, posix=True)
+        return parts[0] if parts else raw_tok
+    except ValueError:
+        return raw_tok.strip('"').strip("'")
+
+
 def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | None:
     """
     Detect `VAR=val` environment assignments placed AFTER a wrapper executable
@@ -1877,10 +1892,7 @@ def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | Non
     """
     if not launch_options or "=" not in launch_options:
         return None
-    try:
-        toks = shlex.split(launch_options, posix=True)
-    except ValueError:
-        toks = launch_options.split()
+    raw_toks = _RAW_TOK_RE.findall(launch_options.strip())
 
     seen_wrapper: str | None = None
     in_env_cmd = False
@@ -1888,7 +1900,8 @@ def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | Non
     env_expect_arg: str | None = None
     bad_vars: list[str] = []
 
-    for tok in toks:
+    for rtok in raw_toks:
+        tok = _unquote_tok(rtok)
         if tok == "%command%":
             break
         if in_env_cmd and env_expect_arg == "req":
@@ -1927,11 +1940,12 @@ def detect_env_after_wrapper(launch_options: str) -> tuple[str, list[str]] | Non
                     break
             continue
 
-        if _ENV_ASSIGN_RE.match(tok):
-            if in_env_cmd:
-                env_opts_open = False
-            elif seen_wrapper is not None:
-                bad_vars.append(tok.split("=", 1)[0] + "=...")
+        if in_env_cmd and _ENV_ASSIGN_RE.match(tok):
+            env_opts_open = False
+            continue
+        if not in_env_cmd and _ENV_ASSIGN_RE.match(rtok):
+            if seen_wrapper is not None:
+                bad_vars.append(rtok.split("=", 1)[0] + "=...")
             continue
 
         # Any non-assignment command token ends the `env [OPTION]... [NAME=VALUE]...` prefix
@@ -2246,26 +2260,34 @@ def evaluate_findings(
             add("INFO", "MAKO", f"Anti-Lag is disabled on {len(no_antilag)} MAKO profile(s).", "Enable `anti_lag = true` to cap DXVK/VKD3D frame queue to 1.")
 
         mr = mako.get("mako_run")
-        if isinstance(mr, dict) and mr.get("present"):
-            older_sec = float(mr.get("older_by_sec") or 0.0)
-            exp_fmt = mr.get("expected_wrapper_format")
-            cur_fmt = mr.get("wrapper_format")
-            fmt_drift = bool(exp_fmt and cur_fmt != exp_fmt)
-            if older_sec > 60.0:
-                age_str = f"{round(older_sec / 86400.0, 1)}d" if older_sec >= 86400.0 else f"{int(older_sec)}s"
-                fmt_note = f", format `{cur_fmt or 'legacy'}` vs `{exp_fmt}`" if fmt_drift else (f", format `{cur_fmt}`" if cur_fmt else "")
-                mr_msg = f"`~/.local/bin/mako-run` is older than the installed MAKO plugin (`configuration.py` is newer by {age_str}{fmt_note})."
-            elif fmt_drift:
-                mr_msg = f"`~/.local/bin/mako-run` wrapper format drifted (`{cur_fmt or 'legacy'}` vs expected `{exp_fmt}`)."
-            else:
-                mr_msg = ""
-            if mr_msg:
+        if isinstance(mr, dict):
+            if mr.get("present") is False:
                 add(
                     "WARN",
                     "MAKO",
-                    mr_msg,
-                    "Regenerate `~/.local/bin/mako-run` from MAKO Decky settings so latest v5.8+ Anti-Lag & VRR wrapper updates apply.",
+                    "`~/.local/bin/mako-run` launch wrapper is missing while MAKO is installed.",
+                    "Run `steamos-tune update` (or regenerate `~/.local/bin/mako-run` from MAKO Decky settings).",
                 )
+            elif mr.get("present"):
+                older_sec = float(mr.get("older_by_sec") or 0.0)
+                exp_fmt = mr.get("expected_wrapper_format")
+                cur_fmt = mr.get("wrapper_format")
+                fmt_drift = bool(exp_fmt and cur_fmt != exp_fmt)
+                if older_sec > 60.0:
+                    age_str = f"{round(older_sec / 86400.0, 1)}d" if older_sec >= 86400.0 else f"{int(older_sec)}s"
+                    fmt_note = f", format `{cur_fmt or 'legacy'}` vs `{exp_fmt}`" if fmt_drift else (f", format `{cur_fmt}`" if cur_fmt else "")
+                    mr_msg = f"`~/.local/bin/mako-run` is older than the installed MAKO plugin (`configuration.py` is newer by {age_str}{fmt_note})."
+                elif fmt_drift:
+                    mr_msg = f"`~/.local/bin/mako-run` wrapper format drifted (`{cur_fmt or 'legacy'}` vs expected `{exp_fmt}`)."
+                else:
+                    mr_msg = ""
+                if mr_msg:
+                    add(
+                        "WARN",
+                        "MAKO",
+                        mr_msg,
+                        "Regenerate `~/.local/bin/mako-run` from MAKO Decky settings so latest v5.8+ Anti-Lag & VRR wrapper updates apply.",
+                    )
 
     # Hidden FPS cap & overlay traps (Steam QAM Gamescope caps, MangoHud fps_limit, mangoapp CPU burn)
     overlays = data.get("overlays") or {}

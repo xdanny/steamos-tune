@@ -741,6 +741,15 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_SHORT_ARG_OPTS = frozenset({"a", "u", "C", "S"})
 _ENV_REQ_LONG_OPTS = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
 _ENV_OPT_SIG_LONG_OPTS = frozenset({"--default-signal", "--ignore-signal", "--block-signal"})
+_GAMESCOPE_ARG_OPTS = frozenset({
+    "-W", "-H", "-w", "-h", "-r", "-o", "-m", "-S", "-F", "-O", "-s", "-g", "-T",
+    "--nested-width", "--nested-height", "--output-width", "--output-height",
+    "--nested-refresh", "--nested-unfocused-refresh", "--max-scale", "--scaler",
+    "--filter", "--sharpness", "--fsr-sharpness", "--prefer-output", "--cursor",
+    "--cursor-hotspot", "--cursor-scale-height", "--stats-path", "--PID",
+    "--prefer-vk-device", "--orientation", "--display-index", "--reshade-effect",
+    "--reshade-technique-idx",
+})
 
 
 def _unquote_tok(raw_tok: str) -> str:
@@ -916,6 +925,8 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
     in_env_cmd = False
     env_opts_open = False
     env_expect_arg: str | None = None
+    in_gamescope_opts = False
+    gs_expect_arg = False
     hoist_indices: list[int] = []
     hoisted_names: list[str] = []
 
@@ -930,6 +941,19 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
             env_expect_arg = None
             if re.fullmatch(r"[A-Z0-9_,]+", utok):
                 continue
+
+        if in_gamescope_opts:
+            if gs_expect_arg:
+                gs_expect_arg = False
+                continue
+            if utok == "--":
+                in_gamescope_opts = False
+                continue
+            if utok.startswith("-"):
+                if "=" not in utok and utok in _GAMESCOPE_ARG_OPTS:
+                    gs_expect_arg = True
+                continue
+            in_gamescope_opts = False
 
         base = os.path.basename(utok.replace("\\", "/")).lower()
         if base == "env":
@@ -959,20 +983,36 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
                     break
             continue
 
-        if _ENV_ASSIGN_RE.match(utok):
-            if in_env_cmd:
-                env_opts_open = False
-            elif first_wrapper_idx is not None:
+        # POSIX shell only treats words starting with an UNQUOTED `NAME=` prefix as env assignments;
+        # outer-quoted tokens like `'FOO=bar exec "$@"'` or `"FOO=1"` are literal command/arg words.
+        if in_env_cmd and _ENV_ASSIGN_RE.match(utok):
+            env_opts_open = False
+            continue
+        if not in_env_cmd and _ENV_ASSIGN_RE.match(rtok):
+            if first_wrapper_idx is not None:
                 hoist_indices.append(idx)
-                hoisted_names.append(utok.split("=", 1)[0] + "=...")
+                hoisted_names.append(rtok.split("=", 1)[0] + "=...")
             continue
 
         in_env_cmd = False
         env_opts_open = False
         env_expect_arg = None
-        if base in _KNOWN_LAUNCH_WRAPPERS and first_wrapper_idx is None:
-            first_wrapper_idx = idx
-            first_wrapper_tok = rtok
+        if base in _KNOWN_LAUNCH_WRAPPERS:
+            if first_wrapper_idx is None:
+                first_wrapper_idx = idx
+                first_wrapper_tok = rtok
+            if base == "gamescope":
+                in_gamescope_opts = True
+                gs_expect_arg = False
+            continue
+
+        # Allow simple wrapper flags (e.g. `mangohud --dlsym`) while still in the wrapper chain
+        if first_wrapper_idx is not None and utok.startswith("-"):
+            continue
+
+        # Reached a non-wrapper downstream executable (e.g. `bash -c ...`, `flatpak`, `python3`):
+        # stop hoisting so arguments to that executable are never mutated!
+        break
 
     if hoist_indices and first_wrapper_idx is not None:
         hoist_set = set(hoist_indices)

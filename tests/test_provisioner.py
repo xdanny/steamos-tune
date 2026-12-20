@@ -95,6 +95,13 @@ class TestProvisionerSetup(unittest.TestCase):
                 "renderer_version": "5.8.0",
                 "shaders_state": "ready",
                 "flatpak_branches": ["25.08"],
+                "mako_run": {
+                    "present": True,
+                    "path": "~/.local/bin/mako-run",
+                    "older_by_sec": 0.0,
+                    "wrapper_format": "89",
+                    "expected_wrapper_format": "89",
+                },
             },
             "proton": {
                 "steam_global_compat": "GE-Proton11-19-x86_64",
@@ -247,6 +254,15 @@ class TestProvisionerSetup(unittest.TestCase):
         plan = provisioner.build_setup_plan(drifted, hw, _upstream_fixture(), only="mako")
         self.assertTrue(plan["regenerate_mako_run"])
         self.assertEqual(plan["root_steps"], [])
+
+        # Missing `mako-run` (`None` or `{"present": False}`) on an otherwise up-to-date MAKO install also regenerates
+        for missing_mr in (None, {"present": False, "path": "~/.local/bin/mako-run"}):
+            d_miss = dict(drifted)
+            d_miss["mako"] = {**drifted["mako"], "mako_run": missing_mr}
+            p_miss = provisioner.build_setup_plan(d_miss, hw, _upstream_fixture(), only="mako")
+            self.assertTrue(p_miss["regenerate_mako_run"], missing_mr)
+            self.assertEqual(p_miss["root_steps"], [])
+            self.assertTrue(any("mako-run" in s for s in p_miss["user_steps"]), missing_mr)
 
         buf = io.StringIO()
         fake_proc = mock.MagicMock(returncode=0)

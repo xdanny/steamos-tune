@@ -45,6 +45,13 @@ def _base_deck_telemetry() -> dict:
             "renderer_version": "5.8.0",
             "shaders_state": "ready",
             "flatpak_branches": ["25.08"],
+            "mako_run": {
+                "present": True,
+                "path": "~/.local/bin/mako-run",
+                "older_by_sec": 0.0,
+                "wrapper_format": "89",
+                "expected_wrapper_format": "89",
+            },
         },
         "proton": {
             "steam_custom_tools": [{"dir": "GE-Proton11-19", "version": "1776000000 GE-Proton11-19"}],
@@ -376,6 +383,16 @@ class TestOptiScalerRepairAndBashValidation(unittest.TestCase):
         self.assertTrue(plan["regenerate_mako_run"])
         self.assertEqual(plan["root_steps"], [])
         self.assertTrue(any("mako-run" in s for s in plan["user_steps"]))
+
+        # Codex P2 regression: missing `~/.local/bin/mako-run` (`None` or `{"present": False}`) on an
+        # otherwise up-to-date MAKO install also schedules user-space `mako-run` regeneration!
+        for missing_mr in (None, {"present": False, "path": "~/.local/bin/mako-run"}):
+            d_miss = _base_deck_telemetry()
+            d_miss["mako"]["mako_run"] = missing_mr
+            p_miss = updater.build_update_plan(d_miss, hw, upstream)
+            self.assertTrue(p_miss["regenerate_mako_run"], missing_mr)
+            self.assertEqual(p_miss["root_steps"], [])
+            self.assertTrue(any("mako-run" in s for s in p_miss["user_steps"]), missing_mr)
 
         # Verify v-prefixed / plugin-v-prefixed upstream version never produces `vv5.9.0` or `plugin-vplugin-v5.9.0`
         for raw_ver in ("v5.9.0", "plugin-v5.9.0", "5.9.0"):

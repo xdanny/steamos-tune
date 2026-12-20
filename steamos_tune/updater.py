@@ -602,16 +602,26 @@ def _bash_mako_regenerate_wrapper_block(prefer_staged: bool = False, command_nam
 
 
 def _mako_run_needs_regen(mako: dict[str, Any]) -> bool:
-    """Return True when audit telemetry reports `~/.local/bin/mako-run` missing or drifted."""
-    mr = mako.get("mako_run")
-    if not isinstance(mr, dict):
+    """Return True when MAKO is installed and `~/.local/bin/mako-run` is missing (`None`/`present=False`) or drifted."""
+    mako_installed = bool(
+        mako.get("installed")
+        or mako.get("decky_installed")
+        or mako.get("renderer_installed")
+        or mako.get("plugin_version")
+        or mako.get("renderer_version")
+    )
+    if not mako_installed:
         return False
-    if not mr.get("present"):
+    mr = mako.get("mako_run")
+    if not isinstance(mr, dict) or not mr.get("present"):
         return True
     older_sec = float(mr.get("older_by_sec") or 0.0)
     exp_fmt = mr.get("expected_wrapper_format")
     cur_fmt = mr.get("wrapper_format")
     return bool(older_sec > 60.0 or (exp_fmt and cur_fmt != exp_fmt))
+
+
+_mako_run_needs_regeneration = _mako_run_needs_regen
 
 
 def format_live_verify_reminder(host: str) -> str:

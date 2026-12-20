@@ -172,6 +172,24 @@ class TestOptimizerTransformers(unittest.TestCase):
         self.assertIn('"WINEDLLOVERRIDES=\\"dxgi=n,b\\" mesa_glthread=true ~/.local/bin/mako-run %command% -dx12"', out)
         self.assertIn('"~/.local/bin/mako-run env -u LD_PRELOAD WINEDLLOVERRIDES=\\"dxgi=n,b\\" %command%"', out)
 
+        # Codex P2 regression: downstream executable arguments (e.g. `bash -c 'FOO=bar exec "$@"'`) must NEVER be hoisted!
+        bash_lo = 'mako-run bash -c \'FOO=bar exec "$@"\' -- %command%'
+        self.assertEqual(optimizer.clean_launch_option_string(bash_lo), (bash_lo, []))
+        bash_unq = "mako-run bash -c FOO=bar -- %command%"
+        self.assertEqual(optimizer.clean_launch_option_string(bash_unq), (bash_unq, []))
+        quoted_cmd = 'mako-run "FOO=1" %command%'
+        self.assertEqual(optimizer.clean_launch_option_string(quoted_cmd), (quoted_cmd, []))
+        # Legacy `~/lsfg` before `VAR=val` removes `~/lsfg` cleanly leaving `VAR=val` at the front
+        self.assertEqual(
+            optimizer.clean_launch_option_string('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'),
+            ('WINEDLLOVERRIDES="dxgi=n,b" %command%', ["removed `~/lsfg`"]),
+        )
+        # Gamescope options before `--` still allow hoisting misplaced env vars before `gamescope`
+        self.assertEqual(
+            optimizer.clean_launch_option_string('gamescope -W 1280 -H 800 -r 90 -- WINEDLLOVERRIDES="dxgi=n,b" %command%')[0],
+            'WINEDLLOVERRIDES="dxgi=n,b" gamescope -W 1280 -H 800 -r 90 -- %command%',
+        )
+
     def test_cyberpunk_user_settings_handheld_and_asdict_gate_vs_desktop_skip(self) -> None:
         cp_fixture = json.dumps(
             {
