@@ -487,6 +487,18 @@ class TestLiveCliAndCollector(unittest.TestCase):
         self.assertIn("flow 0.8,", out)
         self.assertNotIn("0.800000012", out)
 
+    def test_select_game_candidate_prefers_focused_appid_over_rss(self) -> None:
+        bg_big = (900000, 1001, "proton", {"SteamAppId": "1091500"})
+        fg_small = (250000, 2002, "proton", {"SteamAppId": "1593500"})
+        fg_shortcut = (180000, 3003, "proton", {"SteamGameId": str((4052902241 << 32) | 0x02000000)})
+        # Focused Steam AppID wins over larger background RSS
+        self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=1593500)[1], 2002)
+        # Focused non-Steam shortcut 32-bit AppID matches 64-bit SteamGameId
+        self.assertEqual(live.select_game_candidate([bg_big, fg_shortcut], focused_app=4052902241)[1], 3003)
+        # Steam UI (769) or unknown focus falls back to largest RSS
+        self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=769)[1], 1001)
+        self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=None)[1], 1001)
+
 
 if __name__ == "__main__":
     unittest.main()

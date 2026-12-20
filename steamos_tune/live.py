@@ -328,6 +328,46 @@ def aggregate_cpu_hogs(rows, min_pct=3.0, limit=6):
     return hogs[:limit]
 
 
+def _candidate_matches_focused_app(env, focused_app):
+    """Return True if process env matches Gamescope `focused_app` (raw AppID or 64-bit shortcut GameID)."""
+    if focused_app in (None, 0, 769):
+        return False
+    try:
+        focus_int = int(focused_app)
+    except (TypeError, ValueError):
+        return False
+    if focus_int <= 0 or focus_int == 769:
+        return False
+    focus_s = str(focus_int)
+    env = env or {}
+    for key in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"):
+        raw = str(env.get(key) or "").strip()
+        if not raw or raw == "0":
+            continue
+        if raw == focus_s:
+            return True
+        if raw.isdigit():
+            val = int(raw)
+            if (val >> 32) == focus_int or (val & 0xFFFFFFFF) == focus_int:
+                return True
+    return False
+
+
+def select_game_candidate(candidates, focused_app=None):
+    """
+    Choose the active game from `(rss, pid, kind, env)` candidates.
+
+    Prefers candidates matching Gamescope's `focused_app` (when set and not Steam UI `769`),
+    falling back to largest RSS (tie-broken by PID).
+    """
+    if not candidates:
+        return None
+    focused = [c for c in candidates if _candidate_matches_focused_app(c[3], focused_app)]
+    pool = focused or list(candidates)
+    pool.sort(key=lambda c: (-c[0], c[1]))
+    return pool[0]
+
+
 def parse_nspids(status_text):
     """Return list of PIDs (host + nested namespace PIDs) from `/proc/<pid>/status` `NSpid:` line."""
     for line in (status_text or "").splitlines():
@@ -709,7 +749,14 @@ elif gs_env.get("DISPLAY"):
 disp_env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % UID)
 disp_env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/%d/bus" % UID)
 
-# 2. Active game detection (pure /proc scan; the collector itself is `python3`, a wrapper)
+# 2. Kick off slow probes in parallel while scanning active game candidates
+pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+fut_xprop = pool.submit(probe_xprop, disp_env)
+fut_ctl = pool.submit(probe_steamosctl, disp_env)
+fut_decky = pool.submit(probe_decky)
+fut_cef = pool.submit(probe_cef)
+
+# Active game detection (pure /proc scan; the collector itself is `python3`, a wrapper)
 candidates = []
 for pid, p in procs.items():
     if pid == MY_PID or not p["argv"]:
@@ -725,15 +772,21 @@ for pid, p in procs.items():
         kind = classify_game_process(p["argv"], env)
     if kind:
         candidates.append((p["rss"], pid, kind, env))
-candidates.sort(key=lambda c: (-c[0], c[1]))
-game_pid = candidates[0][1] if candidates else None
 
-# 3. Kick off slow probes in parallel with the sampling window
-pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-fut_xprop = pool.submit(probe_xprop, disp_env)
-fut_ctl = pool.submit(probe_steamosctl, disp_env)
-fut_decky = pool.submit(probe_decky)
-fut_cef = pool.submit(probe_cef)
+gamescope_pre = None
+if len(candidates) > 1:
+    try:
+        gamescope_pre = fut_xprop.result(timeout=2.5)
+    except Exception as exc:
+        ERRORS.append(str(exc)[:160])
+        gamescope_pre = {"available": False}
+selected_candidate = select_game_candidate(
+    candidates,
+    focused_app=(gamescope_pre or {}).get("focused_app"),
+)
+game_pid = selected_candidate[1] if selected_candidate else None
+
+# 3. Sample APU telemetry + per-thread CPU over the requested window
 
 gpu = find_amdgpu()
 tasks0 = task_ticks(game_pid) if game_pid else {}
@@ -795,7 +848,7 @@ if dt > 0:
 game = None
 if game_pid:
     try:
-        rss_pages, _, kind, genv = candidates[0]
+        rss_pages, _, kind, genv = selected_candidate
         gp = procs[game_pid]
         argv0 = gp["argv"][0]
         exe_path = windows_to_unix_path(argv0, genv.get("WINEPREFIX")) if kind == "proton" else argv0
@@ -908,7 +961,7 @@ def fut_result(fut, default):
         ERRORS.append(str(exc)[:160])
         return default
 
-gamescope = fut_result(fut_xprop, {"available": False})
+gamescope = gamescope_pre if gamescope_pre is not None else fut_result(fut_xprop, {"available": False})
 steamosctl = fut_result(fut_ctl, None)
 decky = fut_result(fut_decky, {"rpc_ok": False})
 steam_cef = fut_result(fut_cef, {"ok": False, "pages": 0, "shared_js_context": False})
