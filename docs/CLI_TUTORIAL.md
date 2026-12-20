@@ -140,7 +140,7 @@ steamos-tune setup deck@steamdeck.local --dry-run
 
 ![steamos-tune setup dry-run output](images/02-setup.png)
 
-When the plan looks good, run it without `--dry-run` (or target specific components with `--only decky,helixsr,mako,ge-proton,sysctl,lavd`):
+When the plan looks good, run it without `--dry-run` (or target specific components with `--only decky,mako,helixsr,proton,sysctl` - note `sysctl` covers both VM sysctl and `scx_lavd`):
 
 ```bash
 steamos-tune setup deck@steamdeck.local
@@ -423,6 +423,6 @@ steamos-tune optimize deck@steamdeck.local --rollback 20261220-161000
 | Game feels sluggish (~30 FPS) with MAKO FG on | Run `steamos-tune live deck --sample 3` and `steamos-tune audit deck` | 1. Turn Steam Performance Overlay (`mangoapp`) **Off**.<br>2. Set Steam QAM Frame Limit to **Off / 90 Hz** (a 60 Hz cap halves 2x FG to 30+30).<br>3. If `GPU 99% busy`, run `steamos-tune optimize deck --preset performance --game <name>`. |
 | Game fails immediately with exit `127` | Run `steamos-tune audit deck` (checks env-after-wrapper) | Move `WINEDLLOVERRIDES=...` **before** `~/.local/bin/mako-run %command%` (or run `steamos-tune optimize deck --only launch-options`). |
 | GTA V Enhanced crashes with AMDGPU ring reset | Check `steamos-tune audit deck` (`GPU/Kernel Stability`) | Switch GTA V's OptiScaler proxy from `dxgi.dll` to **`winmm.dll`** (`WINEDLLOVERRIDES="winmm=n,b"`). |
-| Heroic game won't launch with `GE-Proton11+` | Check if Heroic's `tools/proton/GE-Proton-latest` is a symlink | Replace the symlink with a real copy (`cp -aL`) inside Heroic's Flatpak config directory, or run `steamos-tune setup deck --only ge-proton`. |
+| Heroic game won't launch with `GE-Proton11+` | Check if Heroic's `tools/proton/GE-Proton-latest` is a symlink | Replace the symlink with a real copy (`cp -aL`) inside Heroic's Flatpak config directory, or run `steamos-tune setup deck --only proton`. |
 | SteamOS update wiped `sysctl` tweaks | `steamos-tune audit deck` flags `swappiness=60` | Re-apply with `steamos-tune setup deck --only sysctl`. |
-| After HelixSR update, game stopped using HLX FSR 4 | `steamos-tune audit deck` flags `Dx12Upscaler=dlss` | Run `steamos-tune update deck --only optiscaler` (repairs `Dx12Upscaler=ffx`, `UpscalerIndex=0`, `LogToFile=false`, `LogLevel=3`). |
+| After HelixSR update, game stopped using HLX FSR 4 | `steamos-tune audit deck` flags `Dx12Upscaler=dlss` | Run `steamos-tune update deck --no-root` (repairs `Dx12Upscaler=ffx` and `UpscalerIndex=0` without sudo), and `steamos-tune optimize deck --only optiscaler-logs` to silence verbose disk logging. |
