@@ -608,6 +608,46 @@ class TestCleanerFilesystemSafety(unittest.TestCase):
         self.assertIn("steamos-tune clean deck@192.168.0.228 --only trash,orphans --apply", rep)
         self.assertNotIn("protons", rep)
 
+    @unittest.skipUnless(os.name != "nt", "requires POSIX symlink permissions")
+    def test_colon_separated_absolute_steam_compat_tool_paths_protects_all_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            steam_root = home / ".local/share/Steam"
+            ctd = steam_root / "compatibilitytools.d"
+            cfg_dir = steam_root / "userdata/12345/config"
+            ctd.mkdir(parents=True)
+            cfg_dir.mkdir(parents=True)
+
+            p_aux = ctd / "Proton auxiliary"
+            p_old = ctd / "GE-Proton10-1"
+            p_new = ctd / "GE-Proton11-19"
+            p_unused = ctd / "GE-Proton9-20"
+            for d in (p_aux, p_old, p_new, p_unused):
+                d.mkdir(parents=True)
+                (d / "proton").write_bytes(b"P" * 4096)
+            p_pinned = ctd / "Proton pinned"
+            os.symlink(str(p_old), str(p_pinned))
+
+            compat_paths = f"{p_aux}:{p_pinned}"
+            vdf_lo = f'STEAM_COMPAT_TOOL_PATHS=\\"{compat_paths}\\" %command%'
+            (cfg_dir / "localconfig.vdf").write_text(
+                '"UserLocalConfigStore"\n{\n  "Software"\n  {\n    "Valve"\n    {\n      "Steam"\n      {\n        "apps"\n        {\n          "1091500"\n          {\n            "LaunchOptions" "'
+                + vdf_lo
+                + '"\n          }\n        }\n      }\n    }\n  }\n}\n',
+                encoding="utf-8",
+            )
+
+            res = cleaner.execute_local_clean(
+                only="protons", apply=True, home_dir=home, steam_running=False, run_flatpak=False
+            )
+            self.assertEqual(res["errors"], [])
+            # Both colon-separated absolute entries AND backing target GE-Proton10-1 MUST survive!
+            self.assertTrue(p_aux.is_dir())
+            self.assertTrue(p_pinned.is_symlink())
+            self.assertTrue(p_old.is_dir())
+            self.assertTrue(p_new.is_dir())
+            self.assertFalse(p_unused.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

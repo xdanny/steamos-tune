@@ -603,17 +603,21 @@ def _extract_proton_runners_from_unquoted_arg(
     (preserving spaces inside `dir_name`, e.g. `.../compatibilitytools.d/Proton pinned/proton`).
     Also splits `KEY=VAL1:VAL2` environment assignments such as `STEAM_COMPAT_TOOL_PATHS=...`.
     """
-    candidates = [raw_arg]
+    candidates: list[str] = []
     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw_arg):
         val = raw_arg.split("=", 1)[1].strip().strip('"').strip("'")
-        candidates.append(val)
-        for sub in re.split(r":(?![/\\])", val):
-            if sub.strip():
-                candidates.append(sub.strip())
+        if ":" in val and not re.match(r"^[A-Za-z]:[/\\]", val):
+            for sub in re.split(r":(?!//)", val):
+                if sub.strip():
+                    candidates.append(sub.strip())
+        elif val:
+            candidates.append(val)
     elif ":" in raw_arg and not re.match(r"^[A-Za-z]:[/\\]", raw_arg):
-        for sub in re.split(r":(?![/\\])", raw_arg):
+        for sub in re.split(r":(?!//)", raw_arg):
             if sub.strip():
                 candidates.append(sub.strip())
+    else:
+        candidates.append(raw_arg)
 
     found: list[tuple[str, Path | None]] = []
     for cand in candidates:
