@@ -143,6 +143,9 @@ class TestLiveParsers(unittest.TestCase):
             r"C:\windows\system32\start.exe",
             r"C:\Program Files (x86)\Steam\steamwebhelper.exe",
             r"Z:\home\deck\Games\CP2077\REDprelauncher\REDlauncher.exe",
+            r"C:\Program Files\Rockstar Games\Launcher\Launcher.exe",
+            r"C:\Program Files\Rockstar Games\Launcher\LauncherPatcher.exe",
+            r"C:\Program Files\Rockstar Games\Social Club\SocialClubHelper.exe",
             r"C:\windows\system32\xalia.exe",
         ):
             self.assertIsNone(cls([helper], {"SteamAppId": "1091500"}), helper)
@@ -152,6 +155,7 @@ class TestLiveParsers(unittest.TestCase):
         self.assertIsNone(cls(["/home/deck/.local/share/Steam/ubuntu12_32/reaper", "SteamLaunch", "AppId=1091500"], steam_env))
         self.assertIsNone(cls(["/bin/bash", "/home/deck/.local/bin/mako-run"], steam_env))
         self.assertIsNone(cls(["wineserver"], steam_env))
+        self.assertIsNone(cls(["/usr/bin/timidity", "-iA"], steam_env))
         self.assertIsNone(cls(["/usr/lib/pressure-vessel/from-host/bin/pv-adverb"], steam_env))
         self.assertIsNone(cls(["/usr/bin/steam-runtime-launcher-service"], steam_env))
         # Native Linux game: requires a non-zero SteamAppId / SteamGameId
@@ -298,9 +302,11 @@ class TestLiveVerdict(unittest.TestCase):
         # amdgpu downclocks under a cap so busy % rises: 90% busy @ 800/1600 MHz is still CAP-LIMITED
         v_dc = live.classify_live_verdict(_game_data(**{"gamescope.fps_limit": 45, "apu.gpu_busy_pct": 90.0, "apu.gpu_clk_mhz": 800}))
         self.assertEqual(v_dc["verdict"], "CAP-LIMITED")
-        # Cap at panel refresh with plenty of headroom -> CAP-LIMITED
+        # Cap at panel refresh with plenty of headroom -> CAP-LIMITED (must NOT print "90 < 90 Hz panel")
         v_eq = live.classify_live_verdict(_game_data(**{"gamescope.fps_limit": 90, "apu.gpu_busy_pct": 50.0, "game.busiest_thread_pct": 40.0}))
         self.assertEqual(v_eq["verdict"], "CAP-LIMITED")
+        self.assertIn("Gamescope FPS limit 90;", v_eq["reason"])
+        self.assertNotIn("< 90 Hz", v_eq["reason"])
         # Cap below panel but GPU saturated at max clocks -> game cannot reach the cap -> GPU-BOUND
         v_gpu = live.classify_live_verdict(_game_data(**{"gamescope.fps_limit": 60, "apu.gpu_busy_pct": 99.0, "apu.gpu_clk_mhz": 1600}))
         self.assertEqual(v_gpu["verdict"], "GPU-BOUND")

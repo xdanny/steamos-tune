@@ -484,7 +484,158 @@ def _bash_set_default_proton_block(target_tool: str, command_name: str = "setup"
     ]
 
 
-def _bash_mako_user_block(mako_ver: str) -> list[str]:
+def _bash_mako_regenerate_wrapper_block(prefer_staged: bool = False, command_name: str = "update") -> list[str]:
+    """
+    Regenerate `~/.local/bin/mako-run` via MAKO's `ConfigurationService` (if present),
+    writing atomically with mode 0755, `bash -n` validation, and backup into `$BAK/manifest.json`.
+    """
+    order_flag = "staged_first" if prefer_staged else "installed_first"
+    return [
+        "echo '--- Regenerating ~/.local/bin/mako-run launch wrapper ---'",
+        f'python3 - "$BAK" "$STAMP" {shlex.quote(command_name)} {shlex.quote(order_flag)} <<\'PY\'',
+        'import datetime, importlib, json, logging, os, shutil, subprocess, sys, types',
+        'bak_dir, stamp, cmd_name, order_flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
+        'home = os.path.expanduser("~")',
+        'staged_dir = os.path.join(home, ".local/share/steamos-tune/stage/Mako")',
+        'installed_dir = os.path.join(home, "homebrew/plugins/Mako")',
+        'cands = [staged_dir, installed_dir] if order_flag == "staged_first" else [installed_dir, staged_dir]',
+        'plug_dir = None',
+        'pkg_name = None',
+        'for cand in cands:',
+        '    for pkg in ("mako_plugin", "mako"):',
+        '        if os.path.isfile(os.path.join(cand, "py_modules", pkg, "configuration.py")):',
+        '            plug_dir, pkg_name = cand, pkg',
+        '            break',
+        '    if plug_dir:',
+        '        break',
+        'if not plug_dir or not pkg_name:',
+        '    print("MAKO ConfigurationService not found; skipping mako-run regeneration.")',
+        '    sys.exit(0)',
+        'm = types.ModuleType("decky")',
+        'm.DECKY_USER_HOME = home',
+        'm.DECKY_PLUGIN_DIR = plug_dir',
+        'm.logger = logging.getLogger("steamos_tune_mako_wrapper")',
+        'sys.modules["decky"] = m',
+        'for p in (os.path.join(plug_dir, "py_modules"), plug_dir):',
+        '    if p not in sys.path:',
+        '        sys.path.insert(0, p)',
+        'cfg_mod = importlib.import_module(f"{pkg_name}.configuration")',
+        'svc_cls = getattr(cfg_mod, "ConfigurationService", None)',
+        'if svc_cls is None:',
+        '    print("ConfigurationService class not present; skipping mako-run regeneration.")',
+        '    sys.exit(0)',
+        'svc = svc_cls()',
+        'logical_target = os.path.abspath(str(getattr(svc, "mako_script_path", os.path.join(home, ".local/bin/mako-run"))))',
+        'real_target = os.path.realpath(logical_target) if os.path.exists(logical_target) else logical_target',
+        'os.makedirs(os.path.dirname(real_target), exist_ok=True)',
+        'bak_name = "mako-run.bak"',
+        'bak_file = os.path.join(bak_dir, bak_name)',
+        'def record_manifest(orig_mode):',
+        '    mf_path = os.path.join(bak_dir, "manifest.json")',
+        '    mf = json.load(open(mf_path, "r", encoding="utf-8")) if os.path.isfile(mf_path) else {',
+        '        "backup_id": stamp, "created_at": datetime.datetime.now().isoformat(timespec="seconds"), "command": cmd_name, "files": []',
+        '    }',
+        '    mf["files"].append({"original_path": real_target, "logical_path": logical_target, "kind": "mako_wrapper", "backup_name": bak_name, "mode": orig_mode})',
+        '    with open(mf_path, "w", encoding="utf-8") as fh:',
+        '        json.dump(mf, fh, indent=2)',
+        'script_text = None',
+        'if hasattr(svc, "_generate_script_content_for_profile") and hasattr(svc, "_get_profile_data"):',
+        '    script_text = svc._generate_script_content_for_profile(svc._get_profile_data())',
+        'elif hasattr(svc, "_generate_script_content") and hasattr(svc, "get_config"):',
+        '    cfg_res = svc.get_config()',
+        '    cfg_data = cfg_res.get("config") if isinstance(cfg_res, dict) else None',
+        '    if isinstance(cfg_data, dict):',
+        '        script_text = svc._generate_script_content(cfg_data)',
+        'if not isinstance(script_text, str) or not script_text.strip():',
+        '    if hasattr(svc, "update_mako_script_from_profile_data") and hasattr(svc, "_get_profile_data"):',
+        '        had_orig = os.path.isfile(real_target)',
+        '        orig_mode = (os.stat(real_target).st_mode & 0o777) if had_orig else 0o755',
+        '        if had_orig:',
+        '            shutil.copy2(real_target, bak_file)',
+        '        try:',
+        '            res = svc.update_mako_script_from_profile_data(svc._get_profile_data())',
+        '            if isinstance(res, dict) and not res.get("success", True):',
+        '                raise RuntimeError(f"ConfigurationService failed to update mako-run: {res}")',
+        '            if not os.path.isfile(real_target):',
+        '                raise RuntimeError("ConfigurationService did not create mako-run")',
+        '            os.chmod(real_target, 0o755)',
+        '            if shutil.which("bash"):',
+        '                chk = subprocess.run(["bash", "-n", real_target], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)',
+        '                if chk.returncode != 0:',
+        '                    raise RuntimeError(f"Generated mako-run failed bash -n validation: {chk.stderr.strip()}")',
+        '        except Exception:',
+        '            if had_orig and os.path.isfile(bak_file):',
+        '                rb_tmp = real_target + ".steamos_tune.rb.tmp"',
+        '                shutil.copy2(bak_file, rb_tmp)',
+        '                os.chmod(rb_tmp, orig_mode)',
+        '                os.replace(rb_tmp, real_target)',
+        '                os.unlink(bak_file)',
+        '            elif not had_orig and os.path.isfile(real_target):',
+        '                os.unlink(real_target)',
+        '            raise',
+        '        if had_orig:',
+        '            record_manifest(orig_mode)',
+        '        print(f"Regenerated {logical_target} via ConfigurationService (chmod 0755, bash -n OK)")',
+        '        sys.exit(0)',
+        '    print("ConfigurationService wrapper generator unavailable; skipping mako-run regeneration.")',
+        '    sys.exit(0)',
+        'script_norm = script_text.replace("\\r\\n", "\\n")',
+        'if not script_norm.endswith("\\n"):',
+        '    script_norm += "\\n"',
+        'tmp_p = real_target + ".steamos_tune.tmp"',
+        'with open(tmp_p, "w", encoding="utf-8", newline="\\n") as fh:',
+        '    fh.write(script_norm)',
+        'os.chmod(tmp_p, 0o755)',
+        'if shutil.which("bash"):',
+        '    chk = subprocess.run(["bash", "-n", tmp_p], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)',
+        '    if chk.returncode != 0:',
+        '        os.unlink(tmp_p)',
+        '        raise RuntimeError(f"Generated mako-run failed bash -n validation: {chk.stderr.strip()}")',
+        'if os.path.isfile(real_target):',
+        '    orig_mode = os.stat(real_target).st_mode & 0o777',
+        '    shutil.copy2(real_target, bak_file)',
+        '    record_manifest(orig_mode)',
+        'os.replace(tmp_p, real_target)',
+        'print(f"Regenerated {logical_target} (chmod 0755, bash -n OK)")',
+        'PY',
+    ]
+
+
+def _mako_run_needs_regen(mako: dict[str, Any]) -> bool:
+    """Return True when MAKO is installed and `~/.local/bin/mako-run` is missing (`None`/`present=False`) or drifted."""
+    mako_installed = bool(
+        mako.get("installed")
+        or mako.get("decky_installed")
+        or mako.get("renderer_installed")
+        or mako.get("plugin_version")
+        or mako.get("renderer_version")
+    )
+    if not mako_installed:
+        return False
+    mr = mako.get("mako_run")
+    if not isinstance(mr, dict) or not mr.get("present"):
+        return True
+    older_sec = float(mr.get("older_by_sec") or 0.0)
+    exp_fmt = mr.get("expected_wrapper_format")
+    cur_fmt = mr.get("wrapper_format")
+    return bool(older_sec > 60.0 or (exp_fmt and cur_fmt != exp_fmt))
+
+
+_mako_run_needs_regeneration = _mako_run_needs_regen
+
+
+def format_live_verify_reminder(host: str) -> str:
+    """Return the mandatory post-apply live in-game verification reminder block."""
+    return (
+        "Next step (verify live in-game):\n"
+        f"  Launch each tuned game and run: steamos-tune live {host}\n"
+        "  Confirm real FPS/headroom, MAKO FG active, /dev/ntsync, FSR 4 DLL loaded,\n"
+        "  zero `mangoapp` CPU hog, and no hidden FPS cap -- never assume config edits worked without testing live!"
+    )
+
+
+def _bash_mako_user_block(mako_ver: str, command_name: str = "update") -> list[str]:
+    mako_ver = re.sub(r"^(?:plugin-|render-)?v*", "", mako_ver)
     mako_url = f"https://github.com/eugeniosegala/MAKO/releases/download/plugin-v{mako_ver}/MAKO-Decky-v{mako_ver}.zip"
     return [
         f'echo "--- Staging MAKO v{mako_ver} & installing Renderer + Flatpak layer ---"',
@@ -522,6 +673,7 @@ def _bash_mako_user_block(mako_ver: str) -> list[str]:
         'PY',
         '"$HOME/.local/share/mako-render/bin/mako-cli" prepare-mako-fg || true',
         '"$HOME/.local/share/mako-render/bin/mako-cli" validate',
+        *_bash_mako_regenerate_wrapper_block(prefer_staged=True, command_name=command_name),
     ]
 
 
@@ -554,6 +706,7 @@ def _bash_mako_root_block(mako_ver: str) -> list[str]:
 
 
 def _bash_helix_user_block(hm_ver: str) -> list[str]:
+    hm_ver = hm_ver.lstrip("v")
     hm_url = f"https://github.com/PeroTuncay/DeckyHelixSRManager/releases/download/v{hm_ver}/HelixSR-Manager.zip"
     return [
         f'echo "--- Staging HelixSR Manager v{hm_ver} ---"',
@@ -715,22 +868,26 @@ def build_update_plan(
         "update_user_flatpaks": False,
         "prepare_mako_shaders": False,
         "refresh_mako_flatpak": False,
+        "regenerate_mako_run": False,
     }
 
-    # 1. MAKO (Decky plugin + native Renderer + Flatpak extension + shaders)
+    # 1. MAKO (Decky plugin + native Renderer + Flatpak extension + shaders + mako-run wrapper)
     mako = data.get("mako", {})
     up_mako = upstream.get("mako") or {}
     if mako.get("installed"):
         cur_p = (mako.get("plugin_version") or "").lstrip("v")
         cur_r = (mako.get("renderer_version") or "").lstrip("v")
-        latest_m = up_mako.get("version")
+        latest_m = re.sub(r"^(?:plugin-|render-)?v*", "", up_mako.get("version") or "") or None
         if latest_m and (
             _norm_ver(latest_m) > _norm_ver(cur_p)
             or _norm_ver(latest_m) > _norm_ver(cur_r)
             or (cur_p and (not cur_r or _norm_ver(cur_p) != _norm_ver(cur_r)))
         ):
             plan["mako_target"] = latest_m
-            plan["user_steps"].append(f"Install MAKO Renderer v{latest_m} + refresh Flatpak VulkanLayer + pre-compile shaders")
+            plan["regenerate_mako_run"] = True
+            plan["user_steps"].append(
+                f"Install MAKO Renderer v{latest_m} + refresh Flatpak VulkanLayer + pre-compile shaders + regenerate `~/.local/bin/mako-run`"
+            )
             plan["root_steps"].append(f"Update MAKO Decky plugin ({cur_p or 'missing'} -> {latest_m})")
             plan["restart_decky"] = True
         else:
@@ -741,6 +898,9 @@ def build_update_plan(
             if heroic_rt and heroic_rt not in (mako.get("flatpak_branches") or []):
                 plan["refresh_mako_flatpak"] = True
                 plan["user_steps"].append(f"Install/refresh MAKO Flatpak VulkanLayer for runtime `{heroic_rt}`")
+            if _mako_run_needs_regen(mako):
+                plan["regenerate_mako_run"] = True
+                plan["user_steps"].append("Regenerate `~/.local/bin/mako-run` launch wrapper via MAKO `ConfigurationService`")
 
     # 2. HelixSR Manager Decky plugin
     cur_hm = data.get("games", {}).get("helixsr_manager_version")
@@ -828,12 +988,14 @@ def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None)
 
     mako_ver = plan.get("mako_target")
     if mako_ver:
-        lines += _bash_mako_user_block(mako_ver)
+        lines += _bash_mako_user_block(mako_ver, command_name="update")
     else:
         if plan.get("prepare_mako_shaders"):
             lines.append('"$HOME/.local/share/mako-render/bin/mako-cli" prepare-mako-fg || true')
         if plan.get("refresh_mako_flatpak"):
             lines += _bash_mako_refresh_flatpak_block()
+        if plan.get("regenerate_mako_run"):
+            lines += _bash_mako_regenerate_wrapper_block(prefer_staged=False, command_name="update")
 
     hm_ver = plan.get("helix_mgr_target")
     if hm_ver:
@@ -955,11 +1117,13 @@ def apply_updates(
 
     if not plan["root_steps"]:
         print("\nAll user-space updates completed cleanly (no sudo/root changes required)!")
+        print("\n" + format_live_verify_reminder(host))
         return 0
 
     if skip_root:
         print("\n[--no-root] Skipped root step. Run manually on the device anytime:")
         print("  bash ~/.local/share/steamos-tune/update_root.sh")
+        print("\n" + format_live_verify_reminder(host))
         return 0
 
     print("\nRunning root updates via interactive SSH (enter your Deck sudo password when prompted)...")
@@ -971,4 +1135,5 @@ def apply_updates(
         return rproc.returncode
 
     print("\nAll updates completed cleanly!")
+    print("\n" + format_live_verify_reminder(host))
     return 0

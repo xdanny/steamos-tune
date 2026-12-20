@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import asdict
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -90,16 +95,17 @@ class TestOptimizerTransformers(unittest.TestCase):
         self.assertIn('<transferQueuesEnabled value="true" />', rdr_out)
         self.assertIn('<tripleBuffered value="false" />', rdr_out)
 
-        # Witcher 3
-        w3 = "[Rendering]\nEnableRT=true\nHairWorksLevel=2\nVSync=true\nMotionBlurIntensity=1.0\nTextureMemoryBudget=800\n"
+        # Witcher 3 (including hidden LimitFPS cap)
+        w3 = "[Rendering]\nLimitFPS=60\nEnableRT=true\nHairWorksLevel=2\nVSync=true\nMotionBlurIntensity=1.0\nTextureMemoryBudget=800\n"
         w3_out, w3_chg = optimizer.tune_witcher3_dx12_settings(w3, self.deck_hw)
-        self.assertEqual(len(w3_chg), 4)
+        self.assertEqual(len(w3_chg), 5)
+        self.assertIn("LimitFPS=0", w3_out)
         self.assertIn("EnableRT=false", w3_out)
         self.assertIn("HairWorksLevel=0", w3_out)
         self.assertIn("VSync=false", w3_out)
         self.assertIn("MotionBlurIntensity=0", w3_out)
 
-        # Oblivion Remastered UE5 Engine.ini
+        # Oblivion Remastered UE5 Engine.ini + GameUserSettings.ini
         ob = "[Core.System]\nPaths=../../../Engine/Content\n\n[SystemSettings]\nr.Lumen.HardwareRayTracing=1\n"
         ob_out, ob_chg = optimizer.tune_oblivion_engine_ini(ob, self.deck_hw)
         self.assertGreaterEqual(len(ob_chg), 5)
@@ -108,12 +114,20 @@ class TestOptimizerTransformers(unittest.TestCase):
         self.assertIn("r.Lumen.HardwareRayTracing=0", ob_out)
         self.assertIn("r.VolumetricFog.GridPixelSize=16", ob_out)
 
-        # God of War
-        gow = "[Graphics]\nVsync=On\nTripleBuffering=On\nLatencyStats=On\nDLSSQuality=Performance\n"
+        ob_gus = "[ScalabilityGroups]\nsg.ShadowQuality=2\n\n[/Script/Altar.AltarGameUserSetting]\nbUseVSync=True\nFrameRateLimit=60.000000\n"
+        gus_out, gus_chg = optimizer.tune_oblivion_game_user_settings_ini(ob_gus, self.deck_hw)
+        self.assertEqual(len(gus_chg), 2)
+        self.assertIn("bUseVSync=False", gus_out)
+        self.assertIn("FrameRateLimit=0.000000", gus_out)
+        self.assertEqual(optimizer.tune_oblivion_game_user_settings_ini(gus_out, self.deck_hw)[1], [])
+
+        # God of War (including hidden FPSLimit cap)
+        gow = "[Graphics]\nVsync=On\nTripleBuffering=On\nLatencyStats=On\nFPSLimit=60\nDLSSQuality=Performance\n"
         gow_out, gow_chg = optimizer.tune_gow_settings_ini(gow, self.deck_hw)
-        self.assertEqual(len(gow_chg), 3)
+        self.assertEqual(len(gow_chg), 4)
         self.assertIn("LatencyStats=Off", gow_out)
         self.assertIn("Vsync=Off", gow_out)
+        self.assertIn("FPSLimit=Off", gow_out)
 
         # Ghost of Tsushima & Nine Sols Wine user.reg (8-digit hex dword preservation!)
         got_reg = (
@@ -149,12 +163,175 @@ class TestOptimizerTransformers(unittest.TestCase):
             '"UserLocalConfigStore"\n{\n\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n'
             '\t\t\t\t\t"1091500"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"DISABLE_LSFG=1 ~/lsfg ~/.local/bin/mako-run %command% -benchmark"\n\t\t\t\t\t}\n'
             '\t\t\t\t\t"814380"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"~/lsfg %command%"\n\t\t\t\t\t}\n'
+            '\t\t\t\t\t"292030"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"~/.local/bin/mako-run WINEDLLOVERRIDES=\\"dxgi=n,b\\" mesa_glthread=true %command% -dx12"\n\t\t\t\t\t}\n'
+            '\t\t\t\t\t"1174180"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"~/.local/bin/mako-run env -u LD_PRELOAD WINEDLLOVERRIDES=\\"dxgi=n,b\\" %command%"\n\t\t\t\t\t}\n'
             '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n'
         )
         out, chg = optimizer.tune_localconfig_vdf(vdf)
-        self.assertEqual(len(chg), 2)
+        # 1091500, 814380, and 292030 changed; 1174180 (`env -u LD_PRELOAD ...`) stays untouched!
+        self.assertEqual(len(chg), 3)
         self.assertIn('"~/.local/bin/mako-run %command%"', out)
         self.assertIn('"LaunchOptions"\t\t""', out)
+        self.assertIn('"WINEDLLOVERRIDES=\\"dxgi=n,b\\" mesa_glthread=true ~/.local/bin/mako-run %command% -dx12"', out)
+        self.assertIn('"~/.local/bin/mako-run env -u LD_PRELOAD WINEDLLOVERRIDES=\\"dxgi=n,b\\" %command%"', out)
+
+        # Codex P2 regression: downstream executable arguments (e.g. `bash -c 'FOO=bar exec "$@"'` or `'DISABLE_LSFG=1 exec "$@"'`) must NEVER be hoisted or stripped!
+        bash_lo = 'mako-run bash -c \'FOO=bar exec "$@"\' -- %command%'
+        self.assertEqual(optimizer.clean_launch_option_string(bash_lo), (bash_lo, []))
+        bash_lsfg = 'mako-run bash -c \'DISABLE_LSFG=1 exec "$@"\' -- %command%'
+        self.assertEqual(optimizer.clean_launch_option_string(bash_lsfg), (bash_lsfg, []))
+        bash_lsfg_unq = "mako-run bash -c DISABLE_LSFG=1 -- %command%"
+        self.assertEqual(optimizer.clean_launch_option_string(bash_lsfg_unq), (bash_lsfg_unq, []))
+        bash_unq = "mako-run bash -c FOO=bar -- %command%"
+        self.assertEqual(optimizer.clean_launch_option_string(bash_unq), (bash_unq, []))
+        quoted_cmd = 'mako-run "FOO=1" %command%'
+        self.assertEqual(optimizer.clean_launch_option_string(quoted_cmd), (quoted_cmd, []))
+        # Unquoted leading `DISABLE_LSFG=1 ~/lsfg %command%` strips both legacy tokens cleanly
+        self.assertEqual(
+            optimizer.clean_launch_option_string("DISABLE_LSFG=1 ~/lsfg %command%"),
+            ("", ["removed `DISABLE_LSFG=1, ~/lsfg`"]),
+        )
+        self.assertEqual(
+            optimizer.clean_launch_option_string("DISABLE_LSFG=1 ENABLE_LSFG=0 ~/lsfg %command% -dx12"),
+            ("%command% -dx12", ["removed `DISABLE_LSFG=1, ENABLE_LSFG=0, ~/lsfg`"]),
+        )
+        # Legacy `~/lsfg` before `VAR=val` removes `~/lsfg` cleanly leaving `VAR=val` at the front
+        self.assertEqual(
+            optimizer.clean_launch_option_string('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'),
+            ('WINEDLLOVERRIDES="dxgi=n,b" %command%', ["removed `~/lsfg`"]),
+        )
+        # Gamescope options before `--` still allow hoisting misplaced env vars before `gamescope`
+        self.assertEqual(
+            optimizer.clean_launch_option_string('gamescope -W 1280 -H 800 -r 90 -- WINEDLLOVERRIDES="dxgi=n,b" %command%')[0],
+            'WINEDLLOVERRIDES="dxgi=n,b" gamescope -W 1280 -H 800 -r 90 -- %command%',
+        )
+        # Escaped double quotes inside double-quoted values & backslash-escaped spaces must stay intact and pass `bash -n`
+        esc_lo = 'DISABLE_LSFG=1 FOO="a \\" b" mako-run %command%'
+        cleaned_esc, esc_diffs = optimizer.clean_launch_option_string(esc_lo)
+        self.assertEqual(cleaned_esc, 'FOO="a \\" b" mako-run %command%')
+        self.assertEqual(esc_diffs, ["removed `DISABLE_LSFG=1`"])
+        bash_bin = shutil.which("bash") if os.name != "nt" else None
+        if bash_bin:
+            shell_probe = cleaned_esc.replace("%command%", "/bin/true") + "\n"
+            chk = subprocess.run([bash_bin, "-n"], input=shell_probe.encode("utf-8"), capture_output=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr.decode("utf-8", errors="replace"))
+        # Unmatched quotes or trailing dangling backslash return untouched (lossless safety)
+        for malformed in (
+            'DISABLE_LSFG=1 FOO="unterminated mako-run %command%',
+            "DISABLE_LSFG=1 FOO='unterminated mako-run %command%",
+            "DISABLE_LSFG=1 mako-run %command% \\",
+        ):
+            self.assertEqual(optimizer.clean_launch_option_string(malformed), (malformed, []))
+
+    def test_cyberpunk_user_settings_handheld_and_asdict_gate_vs_desktop_skip(self) -> None:
+        cp_fixture = json.dumps(
+            {
+                "version": 80,
+                "data": [
+                    {
+                        "group_name": "/graphics/presets",
+                        "options": [
+                            {"name": "FSR4", "type": "string_list", "is_dynamic": True, "value": "Quality", "index": 2},
+                        ],
+                    },
+                    {
+                        "group_name": "/video/display",
+                        "options": [
+                            {"name": "FSR_AntiLag2Mode", "type": "string_list", "value": "Enabled", "index": 1, "values": ["Disabled", "Enabled"]},
+                        ],
+                    },
+                    {
+                        "group_name": "/graphics/advanced",
+                        "options": [
+                            {"name": "Anisotropy", "type": "int_list", "value": 16, "index": 3, "values": [1, 4, 8, 16]},
+                            {"name": "ShadowMeshQuality", "type": "string_list", "value": "High", "index": 2, "values": ["Low", "Medium", "High"]},
+                            {"name": "VolumetricCloudsQuality", "type": "string_list", "value": "High", "index": 2, "values": ["Off", "Medium", "High", "Ultra"]},
+                            {"name": "MaxDynamicDecals", "type": "string_list", "value": "High", "index": 2, "values": ["Low", "Medium", "High", "Ultra"]},
+                            {"name": "ScreenSpaceReflectionsQuality", "type": "string_list", "value": "High", "index": 3, "values": ["Off", "Low", "Medium", "High", "Ultra", "Insane"]},
+                            {"name": "SubsurfaceScatteringQuality", "type": "string_list", "value": "High", "index": 2, "values": ["Low", "Medium", "High"]},
+                            {"name": "MirrorQuality", "type": "string_list", "value": "High", "index": 2, "values": ["Low", "Medium", "High"]},
+                            {"name": "LODPreset", "type": "string_list", "value": "High", "index": 2, "values": ["Low", "Medium", "High"]},
+                        ],
+                    },
+                    {
+                        "group_name": "/graphics/basic",
+                        "options": [
+                            {"name": "MotionBlur", "type": "string_list", "value": "High", "index": 2, "values": ["Off", "Low", "High"]},
+                        ],
+                    },
+                    {
+                        "group_name": "/utilities",
+                        "options": [
+                            {"name": "HDDMode2", "type": "name_list", "value": "Auto", "index": 2, "values": ["Off", "On", "Auto"]},
+                            {"name": "RyzenSMTUtilization", "type": "name_list", "value": "Auto", "index": 0, "values": ["Auto", "On", "Off"]},
+                        ],
+                    },
+                ],
+            },
+            indent=4,
+        ) + "\n"
+
+        # Desktop RTX profile MUST NOT downgrade Cyberpunk presets!
+        dt_out, dt_chg = optimizer.tune_cyberpunk_user_settings_json(cp_fixture, self.desktop_rtx)
+        self.assertEqual(dt_chg, [])
+        self.assertEqual(dt_out, cp_fixture)
+
+        # Handheld profile (both HardwareProfile instance AND serialized `asdict(hw)` over SSH) tunes all 13 options
+        for hw_obj in (self.deck_hw, asdict(self.deck_hw)):
+            tuned_txt, chg = optimizer.tune_cyberpunk_user_settings_json(cp_fixture, hw_obj)
+            self.assertEqual(len(chg), 13)
+            parsed = json.loads(tuned_txt)
+            by_name = {
+                opt["name"]: opt
+                for grp in parsed["data"]
+                for opt in grp["options"]
+            }
+            self.assertEqual((by_name["FSR4"]["value"], by_name["FSR4"]["index"]), ("Balanced", 3))
+            self.assertEqual((by_name["Anisotropy"]["value"], by_name["Anisotropy"]["index"]), (8, 2))
+            self.assertIsInstance(by_name["Anisotropy"]["value"], int)
+            self.assertEqual((by_name["ShadowMeshQuality"]["value"], by_name["ShadowMeshQuality"]["index"]), ("Low", 0))
+            self.assertEqual((by_name["VolumetricCloudsQuality"]["value"], by_name["VolumetricCloudsQuality"]["index"]), ("Off", 0))
+            self.assertEqual((by_name["ScreenSpaceReflectionsQuality"]["value"], by_name["ScreenSpaceReflectionsQuality"]["index"]), ("Off", 0))
+            self.assertEqual((by_name["RyzenSMTUtilization"]["value"], by_name["RyzenSMTUtilization"]["index"]), ("On", 1))
+            self.assertEqual((by_name["HDDMode2"]["value"], by_name["HDDMode2"]["index"]), ("Off", 0))
+            self.assertEqual((by_name["FSR_AntiLag2Mode"]["value"], by_name["FSR_AntiLag2Mode"]["index"]), ("Disabled", 0))
+            # Idempotent on second pass
+            self.assertEqual(optimizer.tune_cyberpunk_user_settings_json(tuned_txt, hw_obj)[1], [])
+
+    def test_heroic_config_tuner_and_optiscaler_log_hygiene_transformers(self) -> None:
+        h_json = json.dumps(
+            {
+                "1423049311": {
+                    "verboseLogs": True,
+                    "winePrefix": "/home/deck/Games/Heroic/Prefixes/default/Cyberpunk 2077",
+                    "launcherArgs": "-nobattleye -benchmark --launcher-skip",
+                    "wineVersion": {"name": "GE-Proton-latest"},
+                },
+                "version": "v0",
+            },
+            indent=2,
+        ) + "\n"
+        h_out, h_chg = optimizer.tune_heroic_game_config_json(h_json)
+        self.assertEqual(len(h_chg), 2)
+        h_doc = json.loads(h_out)
+        self.assertIs(h_doc["1423049311"]["verboseLogs"], False)
+        self.assertEqual(h_doc["1423049311"]["launcherArgs"], "-nobattleye")
+        self.assertEqual(optimizer.tune_heroic_game_config_json(h_out)[1], [])
+
+        # OptiScaler CRLF hygiene: LogToFile=true + LogLevel=2 + Watermark=true -> LogToFile=false + LogLevel=3 (NEVER 0!) + Watermark=false
+        crlf_opti = b"[Log]\r\nLogToFile=true\r\nLogLevel=2\r\n[FSR]\r\nFsr4EnableWatermark=true\r\n"
+        cleaned_opti, o_chg = optimizer.tune_optiscaler_ini_hygiene_bytes(crlf_opti)
+        self.assertEqual(len(o_chg), 3)
+        self.assertNotIn(b"\r\r\n", cleaned_opti)
+        self.assertEqual(cleaned_opti.count(b"\n"), cleaned_opti.count(b"\r\n"))
+        self.assertIn(b"LogToFile=false\r\n", cleaned_opti)
+        self.assertIn(b"LogLevel=3\r\n", cleaned_opti)
+        self.assertNotIn(b"LogLevel=0", cleaned_opti)
+        self.assertIn(b"Fsr4EnableWatermark=false\r\n", cleaned_opti)
+        # Idempotent and preserves quiet LogLevel=4
+        self.assertEqual(optimizer.tune_optiscaler_ini_hygiene_bytes(cleaned_opti)[1], [])
+        quiet_4 = b"[Log]\nLogToFile=false\nLogLevel=4\n[FSR]\nFsr4EnableWatermark=false\n"
+        self.assertEqual(optimizer.tune_optiscaler_ini_hygiene_bytes(quiet_4)[1], [])
 
 
 class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
@@ -344,6 +521,76 @@ class TestEndToEndFilesystemOptimizeAndRollback(unittest.TestCase):
             )
             self.assertIn("All checked MAKO profiles are already optimal!", report_only)
             self.assertNotIn("launch options", report_only)
+
+    def test_e2e_cyberpunk_heroic_optiscaler_logs_exclusions_backup_rollback_and_live_reminder(self) -> None:
+        hw = resolve_hardware_profile({"product": "Galileo", "os_id": "steamos", "gpu_pci_vendor": "0x1002"})
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+
+            # 1. Cyberpunk 2077 UserSettings.json inside Heroic prefix
+            cp_p = (
+                home
+                / "Games/Heroic/Prefixes/default/Cyberpunk 2077/pfx/drive_c/users/steamuser/AppData/Local/CD Projekt Red/Cyberpunk 2077/UserSettings.json"
+            )
+            cp_p.parent.mkdir(parents=True)
+            orig_cp = (
+                json.dumps(
+                    {
+                        "version": 80,
+                        "data": [
+                            {"group_name": "/graphics/presets", "options": [{"name": "FSR4", "is_dynamic": True, "value": "Ultra", "index": 1}]},
+                            {"group_name": "/utilities", "options": [{"name": "RyzenSMTUtilization", "value": "Auto", "index": 0, "values": ["Auto", "On", "Off"]}]},
+                        ],
+                    },
+                    indent=4,
+                )
+                + "\n"
+            ).encode("utf-8")
+            cp_p.write_bytes(orig_cp)
+
+            # 2. Heroic GamesConfig JSON
+            hcfg_p = home / ".var/app/com.heroicgameslauncher.hgl/config/heroic/GamesConfig/1423049311.json"
+            hcfg_p.parent.mkdir(parents=True)
+            orig_hcfg = b'{\n  "1423049311": {\n    "verboseLogs": true,\n    "launcherArgs": "-benchmark -dx12",\n    "wineVersion": {}\n  }\n}\n'
+            hcfg_p.write_bytes(orig_hcfg)
+
+            # 3. Active game OptiScaler.ini vs Heroic root orphan vs HelixSR-Scaler-backup (orphans & backups MUST be skipped!)
+            active_opti = home / "Games/Heroic/Cyberpunk 2077/bin/x64/OptiScaler.ini"
+            backup_opti = home / "Games/Heroic/Cyberpunk 2077/HelixSR-Scaler-backup/OptiScaler.ini"
+            orphan_opti = home / "Games/Heroic/OptiScaler.ini"
+            active_opti.parent.mkdir(parents=True)
+            backup_opti.parent.mkdir(parents=True)
+            orig_opti = b"[Log]\nLogToFile=true\nLogLevel=2\n[FSR]\nFsr4EnableWatermark=true\n"
+            active_opti.write_bytes(orig_opti)
+            backup_opti.write_bytes(orig_opti)
+            orphan_opti.write_bytes(orig_opti)
+
+            # Ensure Steam root dir exists
+            (home / ".local/share/Steam/steamapps/common").mkdir(parents=True)
+
+            res = optimizer.execute_local_optimize(
+                hw, only="games,heroic,optiscaler-logs", home_dir=home, dry_run=False, wineserver_running=False, steam_running=False
+            )
+            self.assertIsNotNone(res["backup_id"])
+            self.assertEqual(len(res["changes"]), 3)
+            # Backup and root orphan OptiScaler.ini MUST remain untouched!
+            self.assertEqual(backup_opti.read_bytes(), orig_opti)
+            self.assertEqual(orphan_opti.read_bytes(), orig_opti)
+            self.assertIn(b"LogToFile=false\nLogLevel=3\n", active_opti.read_bytes())
+            self.assertIn(b'"verboseLogs": false', hcfg_p.read_bytes())
+            self.assertIn(b'"index": 3', cp_p.read_bytes())
+
+            # Report includes mandatory `Next step (verify live in-game):` reminder
+            rep = optimizer.format_optimize_report(hw.display_name, "deck@192.168.0.228", res, only="games,heroic,optiscaler-logs", dry_run=False)
+            self.assertIn("Next step (verify live in-game):", rep)
+            self.assertIn("steamos-tune live deck@192.168.0.228", rep)
+
+            # Full `--rollback latest` restores Cyberpunk, Heroic JSON, and OptiScaler.ini byte-for-byte!
+            rb = optimizer.execute_local_rollback("latest", home_dir=home, wineserver_running=False, steam_running=False)
+            self.assertEqual(rb["backup_id"], res["backup_id"])
+            self.assertEqual(cp_p.read_bytes(), orig_cp)
+            self.assertEqual(hcfg_p.read_bytes(), orig_hcfg)
+            self.assertEqual(active_opti.read_bytes(), orig_opti)
 
 
 if __name__ == "__main__":

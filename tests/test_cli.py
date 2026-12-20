@@ -700,6 +700,9 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertIsNone(
             cli.detect_env_after_wrapper("flatpak run --env=FOO=1 com.heroicgameslauncher.hgl %command%")
         )
+        self.assertIsNone(
+            cli.detect_env_after_wrapper('mako-run bash -c \'FOO=bar exec "$@"\' -- %command%')
+        )
         self.assertEqual(
             cli.detect_env_after_wrapper("mako-run mesa_glthread=true %command%"),
             ("mako-run", ["mesa_glthread=..."]),
@@ -797,6 +800,16 @@ class TestAuditIntelligencePR3(unittest.TestCase):
         self.assertEqual(len(mr_msgs), 1)
         self.assertIn("wrapper format drifted (`v1` vs expected `v2`)", mr_msgs[0])
         self.assertNotIn("-12s", mr_msgs[0])
+        # Missing mako-run (`{"present": False}`) while MAKO is installed emits WARN
+        d_missing_mr = copy.deepcopy(self.deck_data)
+        d_missing_mr["mako"]["mako_run"] = {"present": False, "path": "~/.local/bin/mako-run"}
+        f_missing_mr = cli.evaluate_findings(d_missing_mr, self.deck_hw)
+        self.assertTrue(
+            any(
+                f["area"] == "MAKO" and f["severity"] == "WARN" and "launch wrapper is missing" in f["message"]
+                for f in f_missing_mr
+            )
+        )
         # OptiScaler orphan WARN + single concise verbose/watermark WARN (only CP2077 flagged, NOT RDR2/Witcher3/Sekiro)
         opti_warns = [f for f in findings if f["area"] == "OptiScaler" and f["severity"] == "WARN"]
         self.assertEqual(len(opti_warns), 2)
