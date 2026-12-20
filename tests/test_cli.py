@@ -147,7 +147,32 @@ class TestSubcommandRouting(unittest.TestCase):
         self.assertTrue(s1.remove_conflicts)
         self.assertTrue(s1.set_default_proton)
 
-        # Optimize & rollback
+        # Optimize, presets, --game filter & rollback
+        o_def = cli.parse_args(["optimize", "deck@192.168.0.228"])
+        self.assertEqual(o_def.command, "optimize")
+        self.assertEqual(o_def.preset, "balanced")
+        self.assertEqual(o_def.game_filter, [])
+
+        for preset_name in ("performance", "balanced", "quality", "battery"):
+            op = cli.parse_args(["optimize", "deck@192.168.0.228", "--preset", preset_name])
+            self.assertEqual(op.preset, preset_name)
+
+        og = cli.parse_args([
+            "optimize",
+            "deck@192.168.0.228",
+            "--preset",
+            "performance",
+            "--game",
+            "Cyberpunk",
+            "--game",
+            "rdr2,witcher3,gow,tsushima,oblivion,gtav,sekiro,cyberpunk",
+        ])
+        self.assertEqual(og.preset, "performance")
+        self.assertEqual(
+            og.game_filter,
+            ["cyberpunk", "rdr2", "witcher3", "gow", "tsushima", "oblivion", "gtav", "sekiro"],
+        )
+
         o1 = cli.parse_args(["optimize", "deck@192.168.0.228", "--rollback", "20261219_120000"])
         self.assertEqual(o1.command, "optimize")
         self.assertEqual(o1.rollback, "20261219_120000")
@@ -167,6 +192,36 @@ class TestSubcommandRouting(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx2:
                 cli.parse_args(["optimize", "deck@host", "--only", "bogus"])
             self.assertEqual(ctx2.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as ctx3:
+                cli.parse_args(["optimize", "deck@host", "--preset", "ultra"])
+            self.assertEqual(ctx3.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as ctx4:
+                cli.parse_args(["optimize", "deck@host", "--game", " , "])
+            self.assertEqual(ctx4.exception.code, 2)
+
+    def test_main_optimize_forwards_preset_and_game_filter(self) -> None:
+        fake_data = _healthy_deck_data()
+        with (
+            mock.patch.object(cli, "_collect_with_optional_upstream", return_value=(fake_data, None)),
+            mock.patch.object(cli, "run_optimize", return_value=0) as m_opt,
+        ):
+            rc = cli.main([
+                "optimize",
+                "deck@192.168.0.228",
+                "--preset",
+                "quality",
+                "--game",
+                "witcher3,gow",
+                "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        m_opt.assert_called_once()
+        kwargs = m_opt.call_args.kwargs
+        self.assertEqual(kwargs["preset"], "quality")
+        self.assertEqual(kwargs["game_filter"], ["witcher3", "gow"])
+        self.assertTrue(kwargs["dry_run"])
 
 
 class TestEvaluateFindings(unittest.TestCase):

@@ -2,19 +2,24 @@
 Backup-first, hardware-aware game & MAKO profile optimizer (`steamos-tune optimize`).
 
 Features:
-  - Hardware-aware MAKO `conf.toml` tuning (`quality @ 1.0` -> `balanced @ 0.8` on
-    15 W/30 W handhelds, `anti_lag = true`, `fg_motion_boost = "medium"` on heavy 3D
-    profiles and `"off"` on 60-90 FPS titles) + `mako-cli validate` verification.
+  - Preset-driven (`--preset {performance,balanced,quality,battery}`) and hardware-aware
+    MAKO `conf.toml` tuning (`0.7` / `0.8` / `0.85` flow scale or `battery` native mode,
+    `anti_lag = true`, `fg_motion_boost = "medium"` on heavy 3D profiles and `"off"` on
+    60-90 FPS titles) + `mako-cli validate` verification.
+  - Selective `--game <filter>` targeting across MAKO profiles, AAA game configs,
+    Steam launch options, Heroic configs, and OptiScaler log/watermark hygiene.
   - Anti-cheat-safe per-game graphics tuning across Steam libraries & Heroic:
-      * Red Dead Redemption 2 (`system.xml`: `asyncComputeEnabled`, `transferQueuesEnabled`, `tripleBuffered`)
+      * Cyberpunk 2077 (`UserSettings.json`: synchronized `value` + `index` including dynamic `FSR4`)
+      * Red Dead Redemption 2 (`system.xml`: `asyncComputeEnabled`, `transferQueuesEnabled`, `tripleBuffered`, SSR/AF)
+      * The Witcher 3 (`dx12user.settings`: `LimitFPS=0`, RT/HairWorks/VSync/MotionBlur off, `FSR2Quality`, AF/textures)
+      * God of War (`settings.ini`: `LatencyStats=Off` on AMD, `Vsync=Off`, `FPSLimit=Off`, `DLSSQuality`, `ShadowQuality`)
+      * Ghost of Tsushima (`pfx/user.reg`: 8-digit hex `dword:`, `AntilagMode=0`, SSR/DOF/AF/textures, `wineserver` guard)
+      * Oblivion Remastered (UE5 `Engine.ini` + `GameUserSettings.ini`: PSO precaching, HW Lumen off, `FrameRateLimit=0`, `[ScalabilityGroups]`)
+      * Grand Theft Auto V Enhanced (`settings.xml`: RT off on handhelds, `VSync=0`, `FrameLimit=0`, `fsr3Quality`/`dlssQuality`, AF/textures)
       * Sekiro (`GraphicsConfig.xml`: preserves BOM-less UTF-16LE!)
-      * Ghost of Tsushima (`pfx/user.reg`: 8-digit hex `dword:`, refuses if `wineserver` is active)
-      * The Witcher 3 (`dx12user.settings`: disables RT/HairWorks/VSync/MotionBlur on handhelds)
-      * Oblivion Remastered (UE5 `Engine.ini` `[SystemSettings]`: PSO precaching, disable HW Lumen RT)
-      * God of War (`settings.ini`: `LatencyStats=Off` on AMD, `Vsync=Off`, `TripleBuffering=Off`)
       * Nine Sols (`pfx/user.reg`: Unity VSync `dword:00000000`, refuses if `wineserver` is active)
   - Steam `localconfig.vdf` launch option hygiene (strips stale `~/lsfg`, `DISABLE_LSFG`, `-benchmark`
-    only when Steam is cleanly stopped).
+    and hoists misplaced `VAR=val` tokens only when Steam is cleanly stopped).
   - Full snapshot backup & `--list-backups` / `--rollback <backup-id>` under
     `~/.local/share/steamos-tune/backups/<backup-id>/manifest.json`.
 
@@ -48,6 +53,38 @@ VALID_OPTIMIZE_COMPONENTS = (
     "optiscaler-logs",
 )
 OPTIMIZE_CATEGORIES = VALID_OPTIMIZE_COMPONENTS
+
+VALID_OPTIMIZE_PRESETS = (
+    "performance",
+    "balanced",
+    "quality",
+    "battery",
+)
+DEFAULT_OPTIMIZE_PRESET = "balanced"
+
+_CANONICAL_GAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "cyberpunk": ("cyberpunk", "cyberpunk 2077", "cyberpunk2077", "cp2077", "1091500"),
+    "rdr2": ("rdr2", "red dead", "red dead redemption 2", "reddeadredemption2", "1174180"),
+    "witcher3": ("witcher3", "witcher 3", "the witcher 3", "witcher", "292030"),
+    "gow": ("gow", "god of war", "godofwar", "1593500"),
+    "tsushima": ("tsushima", "ghost of tsushima", "ghostoftsushima", "got", "2215430"),
+    "oblivion": ("oblivion", "oblivion remastered", "oblivionremastered", "2623190"),
+    "gtav": (
+        "gtav",
+        "gta v",
+        "gta5",
+        "gta 5",
+        "gta",
+        "grand theft auto v",
+        "grand theft auto",
+        "gtav enhanced",
+        "gta5_enhanced",
+        "3240220",
+        "271590",
+    ),
+    "sekiro": ("sekiro", "sekiro shadows die twice", "814380"),
+    "ninesols": ("ninesols", "nine sols", "1809540"),
+}
 
 ANTICHEAT_MARKERS = (
     "easyanticheat",
@@ -154,6 +191,84 @@ def parse_optimize_only(only: str | None) -> set[str]:
     return items
 
 
+def parse_optimize_preset(preset: str | None) -> str:
+    """Parse and validate `--preset {performance,balanced,quality,battery}` (default: `balanced`)."""
+    if preset is None or not str(preset).strip():
+        return DEFAULT_OPTIMIZE_PRESET
+    norm = str(preset).strip().lower()
+    if norm not in VALID_OPTIMIZE_PRESETS:
+        raise ValueError(
+            f"Unknown `--preset` {preset!r}. Valid presets: {', '.join(VALID_OPTIMIZE_PRESETS)}"
+        )
+    return norm
+
+
+def parse_game_filter(game_filter: list[str] | tuple[str, ...] | str | None) -> list[str]:
+    """
+    Parse repeatable or comma-separated `--game <filter>` strings into normalized
+    lowercase tokens. Returns `[]` when omitted (meaning all supported games).
+    Raises `ValueError` if `--game` was explicitly provided with only empty tokens.
+    """
+    if game_filter is None:
+        return []
+    if isinstance(game_filter, (list, tuple)) and len(game_filter) == 0:
+        return []
+    raw_items = [game_filter] if isinstance(game_filter, str) else list(game_filter)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        for part in str(raw).split(","):
+            tok = part.strip().lower()
+            if tok and tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    if not out:
+        raise ValueError("`--game` filter must specify at least one non-empty game name or alias.")
+    return out
+
+
+def _expand_filter_token(tok: str) -> tuple[str, ...]:
+    tok_low = tok.strip().lower()
+    tok_compact = re.sub(r"[^a-z0-9]+", "", tok_low)
+    for aliases in _CANONICAL_GAME_ALIASES.values():
+        for al in aliases:
+            if tok_low == al or (tok_compact and tok_compact == re.sub(r"[^a-z0-9]+", "", al)):
+                return aliases
+    return (tok_low,)
+
+
+def _text_matches_term(hay_low: str, hay_compact: str, term: str) -> bool:
+    if not term:
+        return False
+    if term.isdigit():
+        return re.search(rf"(?<![0-9]){re.escape(term)}(?![0-9])", hay_low) is not None
+    if len(term) <= 3:
+        return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", hay_low) is not None
+    if term in hay_low:
+        return True
+    term_compact = re.sub(r"[^a-z0-9]+", "", term)
+    return bool(len(term_compact) >= 4 and term_compact in hay_compact)
+
+
+def matches_game_filter(target: str | tuple[str, ...] | list[str], filters: list[str] | None) -> bool:
+    """Return True when `filters` is empty or `target` matches any `--game` filter/alias."""
+    if not filters:
+        return True
+    if isinstance(target, str) and target in _CANONICAL_GAME_ALIASES:
+        hay = " ".join(_CANONICAL_GAME_ALIASES[target])
+    elif isinstance(target, (tuple, list)):
+        hay = " ".join(str(x) for x in target)
+    else:
+        hay = str(target)
+    hay_low = hay.lower()
+    hay_compact = re.sub(r"[^a-z0-9]+", "", hay_low)
+    for flt in filters:
+        for term in _expand_filter_token(flt):
+            if _text_matches_term(hay_low, hay_compact, term):
+                return True
+    return False
+
+
 def is_anticheat_path(path: str | os.PathLike[str]) -> bool:
     low = str(path).replace("\\", "/").lower()
     return any(tok in low for tok in ANTICHEAT_MARKERS)
@@ -172,17 +287,31 @@ def _classify_profile_motion_boost(profile_blob: str) -> str | None:
     return None
 
 
-def tune_mako_conf_toml(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Tune MAKO `conf.toml` profiles according to HardwareProfile policy."""
+def _append_toml_key(blk: str, kv_line: str) -> str:
+    stripped = blk.rstrip("\n")
+    trailing = blk[len(stripped):] or "\n"
+    return f"{stripped}\n{kv_line}{trailing}"
+
+
+def tune_mako_conf_toml(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+    game_filters: list[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Tune MAKO `conf.toml` profiles according to HardwareProfile and `--preset` policy."""
+    preset_norm = parse_optimize_preset(preset)
+    filters = parse_game_filter(game_filters) if game_filters else []
+
     eol = "\r\n" if "\r\n" in text else "\n"
     norm = text.replace("\r\n", "\n")
     parts = re.split(r"(?m)(?=^\[\[profile\]\]\s*$)", norm)
     if len(parts) <= 1:
         return text, []
 
-    flag_heavy = bool(_hw_attr(hw, "flag_quality_flow1_heavy", False))
+    flag_heavy = bool(_hw_attr(hw, "flag_quality_flow1_heavy", False)) or _is_handheld_or_low_tdp_apu(hw)
     rec_mode = str(_hw_attr(hw, "recommended_mako_mode", "balanced"))
-    rec_flow = _hw_attr(hw, "recommended_flow_scale", 0.8)
+    rec_flow = float(_hw_attr(hw, "recommended_flow_scale", 0.8))
 
     changes: list[str] = []
     rebuilt = [parts[0]]
@@ -192,39 +321,86 @@ def tune_mako_conf_toml(text: str, hw: Any) -> tuple[str, list[str]]:
         m_act = re.search(r'(?m)^\s*active_in\s*=\s*(.+)$', blk)
         pname = m_name.group(1) if m_name else "<unnamed>"
         pblob = f"{pname} {m_act.group(1) if m_act else ''}"
+        if filters and not matches_game_filter(pblob, filters):
+            rebuilt.append(blk)
+            continue
 
-        m_mode = re.search(r'(?m)^(\s*mako_fg_mode\s*=\s*)"([^"]+)"(.*)$', blk)
-        m_flow = re.search(r'(?m)^(\s*flow_scale\s*=\s*)([0-9.]+)(.*)$', blk)
-        cur_mode = m_mode.group(2).strip().lower() if m_mode else ""
-        cur_flow = m_flow.group(2).strip() if m_flow else ""
+        m_fg = re.search(r"(?m)^(\s*frame_generation_enabled\s*=\s*)(true|false)(.*)$", blk, re.I)
+        if preset_norm == "battery":
+            if m_fg:
+                if m_fg.group(2).lower() == "true":
+                    blk = re.sub(
+                        r"(?m)^(\s*frame_generation_enabled\s*=\s*)true(.*)$",
+                        r"\1false\2",
+                        blk,
+                        count=1,
+                        flags=re.I,
+                    )
+                    changes.append(f"MAKO profile `{pname}`: `frame_generation_enabled = true` -> `false` (battery)")
+            else:
+                blk = _append_toml_key(blk, "frame_generation_enabled = false")
+                changes.append(f"MAKO profile `{pname}`: set `frame_generation_enabled = false` (battery)")
+        else:
+            if m_fg and m_fg.group(2).lower() == "false":
+                blk = re.sub(
+                    r"(?m)^(\s*frame_generation_enabled\s*=\s*)false(.*)$",
+                    r"\1true\2",
+                    blk,
+                    count=1,
+                    flags=re.I,
+                )
+                changes.append(f"MAKO profile `{pname}`: `frame_generation_enabled = false` -> `true`")
 
-        if flag_heavy and cur_mode == "quality" and cur_flow in ("1.0", "1"):
-            blk = re.sub(
-                r'(?m)^(\s*mako_fg_mode\s*=\s*)"[^"]+"(.*)$',
-                rf'\1"{rec_mode}"\2',
-                blk,
-                count=1,
-            )
-            blk = re.sub(
-                r'(?m)^(\s*flow_scale\s*=\s*)[0-9.]+(.*)$',
-                rf"\g<1>{rec_flow}\2",
-                blk,
-                count=1,
-            )
-            changes.append(f"MAKO profile `{pname}`: `quality @ {cur_flow}` -> `{rec_mode} @ {rec_flow}`")
+            target_pair: tuple[str, float] | None = None
+            if preset_norm == "performance":
+                target_pair = ("balanced", 0.7)
+            elif preset_norm == "quality":
+                target_pair = ("balanced", 0.85) if flag_heavy else (rec_mode, rec_flow)
+            elif flag_heavy:
+                target_pair = (rec_mode, rec_flow)
 
-        # Ensure anti_lag = true
+            if target_pair is not None:
+                tgt_mode, tgt_flow = target_pair
+                tgt_flow_str = f"{tgt_flow:g}" if "." in f"{tgt_flow:g}" else f"{tgt_flow:.1f}"
+                m_mode = re.search(r'(?m)^(\s*mako_fg_mode\s*=\s*)"([^"]+)"(.*)$', blk)
+                m_flow = re.search(r'(?m)^(\s*flow_scale\s*=\s*)([0-9.]+)(.*)$', blk)
+                cur_mode = m_mode.group(2).strip().lower() if m_mode else ""
+                cur_flow = m_flow.group(2).strip() if m_flow else ""
+                try:
+                    flow_diff = bool(m_flow) and abs(float(cur_flow) - tgt_flow) > 1e-6
+                except ValueError:
+                    flow_diff = bool(m_flow) and (cur_flow != tgt_flow_str)
+                mode_diff = bool(m_mode) and (cur_mode != tgt_mode.lower())
+                if mode_diff or flow_diff:
+                    if m_mode and mode_diff:
+                        blk = re.sub(
+                            r'(?m)^(\s*mako_fg_mode\s*=\s*)"[^"]+"(.*)$',
+                            rf'\1"{tgt_mode}"\2',
+                            blk,
+                            count=1,
+                        )
+                    if m_flow and flow_diff:
+                        blk = re.sub(
+                            r'(?m)^(\s*flow_scale\s*=\s*)[0-9.]+(.*)$',
+                            rf"\g<1>{tgt_flow_str}\2",
+                            blk,
+                            count=1,
+                        )
+                    old_desc = f"{cur_mode or tgt_mode} @ {cur_flow or tgt_flow_str}"
+                    changes.append(f"MAKO profile `{pname}`: `{old_desc}` -> `{tgt_mode} @ {tgt_flow_str}`")
+
+        # Ensure anti_lag = true across all presets
         m_al = re.search(r"(?m)^(\s*anti_lag\s*=\s*)(true|false)(.*)$", blk, re.I)
         if m_al:
             if m_al.group(2).lower() == "false":
                 blk = re.sub(r"(?m)^(\s*anti_lag\s*=\s*)false(.*)$", r"\1true\2", blk, count=1, flags=re.I)
                 changes.append(f"MAKO profile `{pname}`: `anti_lag = false` -> `true`")
         else:
-            blk = blk.rstrip("\n") + "\nanti_lag = true\n"
+            blk = _append_toml_key(blk, "anti_lag = true")
             changes.append(f"MAKO profile `{pname}`: added `anti_lag = true`")
 
-        # Hardware-aware fg_motion_boost on handhelds
-        if flag_heavy:
+        # Hardware-aware fg_motion_boost on handhelds when FG is active
+        if flag_heavy and preset_norm != "battery":
             desired_mb = _classify_profile_motion_boost(pblob)
             if desired_mb is not None:
                 m_mb = re.search(r'(?m)^(\s*fg_motion_boost\s*=\s*)"([^"]+)"(.*)$', blk)
@@ -239,7 +415,7 @@ def tune_mako_conf_toml(text: str, hw: Any) -> tuple[str, list[str]]:
                         )
                         changes.append(f"MAKO profile `{pname}`: `fg_motion_boost` `{old_mb}` -> `{desired_mb}`")
                 else:
-                    blk = blk.rstrip("\n") + f'\nfg_motion_boost = "{desired_mb}"\n'
+                    blk = _append_toml_key(blk, f'fg_motion_boost = "{desired_mb}"')
                     changes.append(f'MAKO profile `{pname}`: set `fg_motion_boost = "{desired_mb}"`')
 
         rebuilt.append(blk)
@@ -250,8 +426,13 @@ def tune_mako_conf_toml(text: str, hw: Any) -> tuple[str, list[str]]:
     return (new_norm.replace("\n", "\r\n") if eol == "\r\n" else new_norm), changes
 
 
-def tune_rdr2_system_xml(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Tune Red Dead Redemption 2 `system.xml` for AMD DX12 async compute & frame pacing."""
+def tune_rdr2_system_xml(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
+    """Tune Red Dead Redemption 2 `system.xml` for AMD DX12 async compute, frame pacing, and handheld preset."""
+    preset_norm = parse_optimize_preset(preset)
     changes: list[str] = []
     out = text
     targets: list[tuple[str, str]] = [("tripleBuffered", "false")]
@@ -261,10 +442,18 @@ def tune_rdr2_system_xml(text: str, hw: Any) -> tuple[str, list[str]]:
             ("transferQueuesEnabled", "true"),
             ("tripleBuffered", "false"),
         ]
+    if _is_handheld_or_low_tdp_apu(hw):
+        if preset_norm in ("performance", "battery"):
+            targets.extend([("waterReflectionSSR", "false"), ("anisotropicFiltering", "4")])
+        elif preset_norm == "balanced":
+            targets.extend([("waterReflectionSSR", "false"), ("anisotropicFiltering", "8")])
+        elif preset_norm == "quality":
+            targets.append(("anisotropicFiltering", "16"))
+
     for tag, desired in targets:
         pat = re.compile(rf'(<{tag}\s+value=")([^"]+)(")', re.I)
         m = pat.search(out)
-        if m and m.group(2).lower() != desired:
+        if m and m.group(2).strip().lower() != desired.lower():
             old_v = m.group(2)
             out = pat.sub(rf"\g<1>{desired}\3", out, count=1)
             changes.append(f"RDR2 `{tag}`: `{old_v}` -> `{desired}`")
@@ -301,19 +490,32 @@ def _encode_encoded_xml(text: str, enc: str) -> bytes:
     return text.encode("utf-8", errors="surrogateescape")
 
 
-def tune_sekiro_graphics_xml_bytes(raw: bytes, hw: Any) -> tuple[bytes, list[str]]:
+def tune_sekiro_graphics_xml_bytes(
+    raw: bytes,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[bytes, list[str]]:
     """Tune Sekiro `GraphicsConfig.xml` while strictly preserving BOM-less UTF-16LE encoding."""
-    if not _hw_attr(hw, "flag_high_presets_in_heavy_games", False):
+    preset_norm = parse_optimize_preset(preset)
+    if not (_hw_attr(hw, "flag_high_presets_in_heavy_games", False) or _is_handheld_or_low_tdp_apu(hw)):
         return raw, []
     enc = _detect_xml_encoding(raw)
     text = _decode_encoded_xml(raw, enc)
     out = text
     changes: list[str] = []
 
+    tiers = {"LOW", "MEDIUM", "HIGH", "MAX"}
+    if preset_norm in ("performance", "battery"):
+        ssao_tgt, shd_tgt, vol_tgt = "LOW", "LOW", "LOW"
+    elif preset_norm == "quality":
+        ssao_tgt, shd_tgt, vol_tgt = "HIGH", "HIGH", "MEDIUM"
+    else:
+        ssao_tgt, shd_tgt, vol_tgt = "MEDIUM", "MEDIUM", "LOW"
+
     rules = [
-        ("SSAO", {"HIGH", "MAX"}, "MEDIUM"),
-        ("ShadowQuality", {"HIGH", "MAX"}, "MEDIUM"),
-        ("VolumetricEffectQuality", {"HIGH", "MAX", "MEDIUM"}, "LOW"),
+        ("SSAO", tiers - {ssao_tgt}, ssao_tgt),
+        ("ShadowQuality", tiers - {shd_tgt}, shd_tgt),
+        ("VolumetricEffectQuality", tiers - {vol_tgt}, vol_tgt),
         ("MotionBlur", {"HIGH", "MAX", "MEDIUM", "LOW", "ON"}, "OFF"),
     ]
     for tag, bad_vals, target in rules:
@@ -329,18 +531,39 @@ def tune_sekiro_graphics_xml_bytes(raw: bytes, hw: Any) -> tuple[bytes, list[str
     return _encode_encoded_xml(out, enc), changes
 
 
-def tune_witcher3_dx12_settings(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Tune The Witcher 3 `dx12user.settings` according to HardwareProfile (and clear hidden LimitFPS caps)."""
+def tune_witcher3_dx12_settings(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
+    """Tune The Witcher 3 `dx12user.settings` according to HardwareProfile and `--preset`."""
+    preset_norm = parse_optimize_preset(preset)
     out = text
     changes: list[str] = []
     desired_pairs: list[tuple[str, set[str] | None, str]] = [("LimitFPS", None, "0")]
-    if _hw_attr(hw, "flag_ray_tracing", False):
+    if _hw_attr(hw, "flag_ray_tracing", False) or _is_handheld_or_low_tdp_apu(hw):
         desired_pairs.append(("EnableRT", {"true", "1"}, "false"))
-    if _hw_attr(hw, "flag_high_presets_in_heavy_games", False):
+    if _hw_attr(hw, "flag_high_presets_in_heavy_games", False) or _is_handheld_or_low_tdp_apu(hw):
         desired_pairs.extend([
             ("HairWorksLevel", {"1", "2", "3"}, "0"),
             ("VSync", {"true", "1"}, "false"),
             ("MotionBlurIntensity", None, "0"),
+            ("DLSSGMode", None, "0"),
+            ("FSRFramegen", None, "0"),
+        ])
+    if _is_handheld_or_low_tdp_apu(hw):
+        if preset_norm == "performance":
+            fsr2_q, aniso, downscale = "3", "8", "1"
+        elif preset_norm == "quality":
+            fsr2_q, aniso, downscale = "1", "16", "0"
+        else:
+            fsr2_q, aniso, downscale = "2", "8", "1"
+        desired_pairs.extend([
+            ("FSR2Quality", {"0", "1", "2", "3", "4"} - {fsr2_q}, fsr2_q),
+            ("MaxTextureAnizotropy", {"1", "2", "4", "8", "16"} - {aniso}, aniso),
+            ("TextureDownscale", {"0", "1", "2", "3"} - {downscale}, downscale),
+            ("DetailTextureDownscale", {"0", "1", "2", "3"} - {downscale}, downscale),
+            ("AtlasTextureDownscale", {"0", "1", "2", "3"} - {downscale}, downscale),
         ])
 
     for key, trigger_set, desired in desired_pairs:
@@ -357,8 +580,13 @@ def tune_witcher3_dx12_settings(text: str, hw: Any) -> tuple[str, list[str]]:
     return (out if changes else text), changes
 
 
-def tune_oblivion_engine_ini(text: str, hw: Any) -> tuple[str, list[str]]:
+def tune_oblivion_engine_ini(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
     """Tune Oblivion Remastered UE5 `Engine.ini` `[SystemSettings]`."""
+    preset_norm = parse_optimize_preset(preset)
     eol = "\r\n" if "\r\n" in text else "\n"
     had_nl = text.endswith("\n") or not text
     lines = [ln.rstrip("\r") for ln in text.split("\n")]
@@ -371,10 +599,11 @@ def tune_oblivion_engine_ini(text: str, hw: Any) -> tuple[str, list[str]]:
         ("r.MotionBlurQuality", "0"),
         ("r.Tonemapper.GrainQuantization", "0"),
     ]
-    if _hw_attr(hw, "flag_ray_tracing", False):
+    if _hw_attr(hw, "flag_ray_tracing", False) or _is_handheld_or_low_tdp_apu(hw):
         desired.append(("r.Lumen.HardwareRayTracing", "0"))
-    if _hw_attr(hw, "flag_high_presets_in_heavy_games", False):
-        desired.append(("r.VolumetricFog.GridPixelSize", "16"))
+    if _hw_attr(hw, "flag_high_presets_in_heavy_games", False) or _is_handheld_or_low_tdp_apu(hw):
+        fog_grid = "8" if preset_norm == "quality" else "16"
+        desired.append(("r.VolumetricFog.GridPixelSize", fog_grid))
 
     desired_map = dict(desired)
     seen_keys: set[str] = set()
@@ -444,9 +673,52 @@ _OBLIVION_GUS_SECTIONS = (
 )
 
 
-def tune_oblivion_game_user_settings_ini(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Clear hidden in-game FPS cap and double V-Sync in Oblivion Remastered `GameUserSettings.ini`."""
-    del hw
+def _oblivion_scalability_targets(preset_norm: str) -> dict[str, tuple[str, str]]:
+    if preset_norm in ("performance", "battery"):
+        pairs = (
+            ("sg.ResolutionQuality", "50"),
+            ("sg.ViewDistanceQuality", "0"),
+            ("sg.ShadowQuality", "0"),
+            ("sg.GlobalIlluminationQuality", "0"),
+            ("sg.ReflectionQuality", "0"),
+            ("sg.FoliageQuality", "0"),
+            ("sg.TextureQuality", "1"),
+        )
+    elif preset_norm == "quality":
+        pairs = (
+            ("sg.ResolutionQuality", "65"),
+            ("sg.ViewDistanceQuality", "2"),
+            ("sg.ShadowQuality", "1"),
+            ("sg.GlobalIlluminationQuality", "1"),
+            ("sg.ReflectionQuality", "1"),
+            ("sg.FoliageQuality", "1"),
+            ("sg.TextureQuality", "2"),
+        )
+    else:
+        pairs = (
+            ("sg.ResolutionQuality", "50"),
+            ("sg.ViewDistanceQuality", "1"),
+            ("sg.ShadowQuality", "0"),
+            ("sg.GlobalIlluminationQuality", "0"),
+            ("sg.ReflectionQuality", "0"),
+            ("sg.FoliageQuality", "0"),
+            ("sg.TextureQuality", "2"),
+        )
+    return {k.lower(): (k, v) for k, v in pairs}
+
+
+def tune_oblivion_game_user_settings_ini(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
+    """
+    Clear hidden in-game FPS cap and double V-Sync in Oblivion Remastered
+    `GameUserSettings.ini`, and tune `[ScalabilityGroups]` on handhelds.
+    """
+    preset_norm = parse_optimize_preset(preset)
+    sg_targets = _oblivion_scalability_targets(preset_norm) if _is_handheld_or_low_tdp_apu(hw) else {}
+
     eol = "\r\n" if "\r\n" in text else "\n"
     had_nl = text.endswith("\n") or not text
     lines = [ln.rstrip("\r") for ln in text.split("\n")]
@@ -470,6 +742,23 @@ def tune_oblivion_game_user_settings_ini(text: str, hw: Any) -> tuple[str, list[
             cur_sec_start = len(out) if sec in _OBLIVION_GUS_SECTIONS else None
             out.append(ln)
             continue
+
+        if sec == "scalabilitygroups" and sg_targets and "=" in ln and not ln.lstrip().startswith((";", "#")):
+            k_raw, v_raw = ln.split("=", 1)
+            k_low = k_raw.strip().lower()
+            v = v_raw.strip()
+            if k_low in sg_targets:
+                canon_k, want_v = sg_targets[k_low]
+                try:
+                    same_num = abs(float(v) - float(want_v)) <= 1e-6
+                except ValueError:
+                    same_num = (v == want_v)
+                if not same_num:
+                    out.append(f"{canon_k}={want_v}")
+                    changes.append(f"Oblivion GameUserSettings.ini `{canon_k}`: `{v}` -> `{want_v}`")
+                else:
+                    out.append(ln)
+                continue
 
         if sec in _OBLIVION_GUS_SECTIONS and "=" in ln and not ln.lstrip().startswith((";", "#")):
             k_raw, v_raw = ln.split("=", 1)
@@ -528,13 +817,26 @@ def tune_oblivion_game_user_settings_ini(text: str, hw: Any) -> tuple[str, list[
     return eol.join(out) + (eol if had_nl else ""), changes
 
 
-def tune_gow_settings_ini(text: str, hw: Any) -> tuple[str, list[str]]:
-    """Tune God of War `settings.ini` (disable NVIDIA LatencyStats on AMD + double VSync + hidden FPSLimit)."""
+def tune_gow_settings_ini(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
+    """Tune God of War `settings.ini` (disable NVIDIA LatencyStats on AMD, VSync/FPSLimit, and handheld preset)."""
+    preset_norm = parse_optimize_preset(preset)
     out = text
     changes: list[str] = []
     rules: list[tuple[str, str]] = [("Vsync", "Off"), ("TripleBuffering", "Off"), ("FPSLimit", "Off")]
     if _hw_attr(hw, "gpu_vendor") != "nvidia":
         rules.insert(0, ("LatencyStats", "Off"))
+    if _is_handheld_or_low_tdp_apu(hw):
+        if preset_norm == "performance":
+            rules.extend([("DLSSQuality", "Performance"), ("ShadowQuality", "Low")])
+        elif preset_norm == "quality":
+            rules.extend([("DLSSQuality", "Quality"), ("ShadowQuality", "Original")])
+        else:
+            rules.extend([("DLSSQuality", "Balanced"), ("ShadowQuality", "Low")])
+
     for key, target in rules:
         pat = re.compile(rf"(?im)^({re.escape(key)}=)([^\s;\r\n]+)")
         m = pat.search(out)
@@ -545,11 +847,16 @@ def tune_gow_settings_ini(text: str, hw: Any) -> tuple[str, list[str]]:
     return (out if changes else text), changes
 
 
-def tune_got_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
+def tune_got_user_reg(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
     """
     Tune Ghost of Tsushima Wine `user.reg` (`Graphics` key) while strictly
     preserving 8-digit lowercase hex `dword:00000000` formatting.
     """
+    preset_norm = parse_optimize_preset(preset)
     eol = "\r\n" if "\r\n" in text else "\n"
     had_nl = text.endswith("\n")
     lines = [ln.rstrip("\r") for ln in text.split("\n")]
@@ -560,14 +867,39 @@ def tune_got_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
         "VSync": 0,
         "FrameGen": 0,
         "DLSSG": 0,
+        "AntilagMode": 0,
         "MotionBlurScale": 0,
         "FilmGrainStrength": 0,
     }
+    clamp_max_keys: dict[str, int] = {}
     if _hw_attr(hw, "gpu_vendor") == "amd":
         desired["AsyncCompute"] = 1
-    if _hw_attr(hw, "flag_high_presets_in_heavy_games", False):
-        desired["ShadowQuality"] = 0
-        desired["VolumetricFogQuality"] = 0
+    if _hw_attr(hw, "flag_high_presets_in_heavy_games", False) or _is_handheld_or_low_tdp_apu(hw):
+        desired["Vignette"] = 0
+        desired["LensFlares"] = 0
+        if preset_norm in ("performance", "battery"):
+            desired["ShadowQuality"] = 0
+            desired["VolumetricFogQuality"] = 0
+            desired["ScreenSpaceReflections"] = 0
+            desired["DOFQuality"] = 0
+            desired["TextureQuality"] = 1
+            desired["TextureFiltering"] = 3
+        elif preset_norm == "quality":
+            desired["ShadowQuality"] = 1
+            desired["VolumetricFogQuality"] = 1
+            desired["ScreenSpaceReflections"] = 1
+            desired["DOFQuality"] = 1
+            desired["TextureQuality"] = 2
+            desired["TextureFiltering"] = 4
+            clamp_max_keys = {"ScreenSpaceReflections": 1, "DOFQuality": 1}
+        else:
+            desired["ShadowQuality"] = 0
+            desired["VolumetricFogQuality"] = 0
+            desired["ScreenSpaceReflections"] = 0
+            desired["DOFQuality"] = 0
+            desired["TextureQuality"] = 2
+            desired["TextureFiltering"] = 3
+            clamp_max_keys = {"ShadowQuality": 1, "VolumetricFogQuality": 1}
 
     in_got_gfx = False
     changes: list[str] = []
@@ -585,8 +917,7 @@ def tune_got_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
                 k = m.group(1)
                 cur_val = int(m.group(2), 16)
                 tgt_val = desired[k]
-                # For ShadowQuality / VolumetricFogQuality only clamp presets > 1
-                if k in ("ShadowQuality", "VolumetricFogQuality") and cur_val <= 1:
+                if k in clamp_max_keys and cur_val <= clamp_max_keys[k]:
                     out.append(ln)
                     continue
                 if cur_val != tgt_val:
@@ -598,6 +929,83 @@ def tune_got_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
     if not changes:
         return text, []
     return eol.join(out) + (eol if had_nl else ""), changes
+
+
+def tune_gtav_settings_xml(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
+    """
+    Tune Grand Theft Auto V Enhanced `settings.xml` (clears VSync, FrameLimit,
+    double FrameGen, Reflex on non-NVIDIA, RT on handhelds, and scales FSR3/DLSS/AF/textures).
+    """
+    preset_norm = parse_optimize_preset(preset)
+    out = text
+    changes: list[str] = []
+    targets: list[tuple[str, str]] = [
+        ("VSync", "0"),
+        ("FrameLimit", "0"),
+        ("FrameGenType", "0"),
+    ]
+    if _hw_attr(hw, "gpu_vendor") != "nvidia":
+        targets.append(("ReflexMode", "0"))
+    if _hw_attr(hw, "flag_ray_tracing", False) or _is_handheld_or_low_tdp_apu(hw):
+        targets.extend([
+            ("Raytracing_Enabled", "false"),
+            ("RTShadows_Enabled", "false"),
+            ("RTAmbientOcclusion_Enabled", "false"),
+            ("RTReflection_Enabled", "false"),
+            ("RTIndirectDiffuse_Enabled", "false"),
+        ])
+    if _is_handheld_or_low_tdp_apu(hw):
+        targets.append(("MotionBlurStrength", "0.000000"))
+        if preset_norm == "performance":
+            targets.extend([
+                ("ResScalingType", "3"),
+                ("fsr3Quality", "3"),
+                ("dlssQuality", "3"),
+                ("TextureQuality", "1"),
+                ("AnisotropicFiltering", "8"),
+                ("ShadowQuality", "0"),
+            ])
+        elif preset_norm == "quality":
+            targets.extend([
+                ("ResScalingType", "3"),
+                ("fsr3Quality", "1"),
+                ("dlssQuality", "1"),
+                ("TextureQuality", "2"),
+                ("AnisotropicFiltering", "16"),
+                ("ShadowQuality", "1"),
+            ])
+        else:
+            targets.extend([
+                ("ResScalingType", "3"),
+                ("fsr3Quality", "2"),
+                ("dlssQuality", "2"),
+                ("TextureQuality", "1"),
+                ("AnisotropicFiltering", "8"),
+                ("ShadowQuality", "1"),
+            ])
+
+    for tag, desired in targets:
+        pat = re.compile(rf'(<{re.escape(tag)}\s+value=")([^"]+)(")', re.I)
+        m = pat.search(out)
+        if not m:
+            continue
+        cur_v = m.group(2).strip()
+        if tag == "MotionBlurStrength":
+            try:
+                is_same = float(cur_v) == 0.0
+            except ValueError:
+                is_same = (cur_v.lower() == desired.lower())
+        else:
+            is_same = (cur_v.lower() == desired.lower())
+        if not is_same:
+            out = pat.sub(rf"\g<1>{desired}\3", out, count=1)
+            changes.append(f"GTA V Enhanced `{tag}`: `{cur_v}` -> `{desired}`")
+
+    return (out if changes else text), changes
 
 
 def tune_ninesols_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
@@ -632,21 +1040,34 @@ def tune_ninesols_user_reg(text: str, hw: Any) -> tuple[str, list[str]]:
     return eol.join(out) + (eol if had_nl else ""), changes
 
 
-_CYBERPUNK_HANDHELD_TARGETS: tuple[tuple[str, Any, int | None], ...] = (
-    ("FSR4", "Balanced", 3),
-    ("Anisotropy", 8, None),
-    ("ShadowMeshQuality", "Low", None),
-    ("VolumetricCloudsQuality", "Off", None),
-    ("MaxDynamicDecals", "Low", None),
-    ("ScreenSpaceReflectionsQuality", "Off", None),
-    ("SubsurfaceScatteringQuality", "Low", None),
-    ("MirrorQuality", "Low", None),
-    ("LODPreset", "Low", None),
-    ("MotionBlur", "Off", None),
-    ("HDDMode2", "Off", None),
-    ("RyzenSMTUtilization", "On", None),
-    ("FSR_AntiLag2Mode", "Disabled", None),
-)
+def _cyberpunk_handheld_targets(preset_norm: str) -> tuple[tuple[str, Any, int | None], ...]:
+    if preset_norm == "performance":
+        fsr4 = ("Performance", 4)
+        aniso, shd, decals, sss, lod = 8, "Low", "Low", "Low", "Low"
+    elif preset_norm == "quality":
+        fsr4 = ("Quality", 2)
+        aniso, shd, decals, sss, lod = 16, "Medium", "Medium", "Medium", "Medium"
+    else:
+        fsr4 = ("Balanced", 3)
+        aniso, shd, decals, sss, lod = 8, "Low", "Low", "Low", "Low"
+    return (
+        ("FSR4", fsr4[0], fsr4[1]),
+        ("Anisotropy", aniso, None),
+        ("ShadowMeshQuality", shd, None),
+        ("VolumetricCloudsQuality", "Off", None),
+        ("MaxDynamicDecals", decals, None),
+        ("ScreenSpaceReflectionsQuality", "Off", None),
+        ("SubsurfaceScatteringQuality", sss, None),
+        ("MirrorQuality", "Low", None),
+        ("LODPreset", lod, None),
+        ("MotionBlur", "Off", None),
+        ("HDDMode2", "Off", None),
+        ("RyzenSMTUtilization", "On", None),
+        ("FSR_AntiLag2Mode", "Disabled", None),
+    )
+
+
+_CYBERPUNK_HANDHELD_TARGETS = _cyberpunk_handheld_targets(DEFAULT_OPTIMIZE_PRESET)
 
 
 def _detect_json_indent(text: str, default: int = 4) -> int:
@@ -660,12 +1081,18 @@ def _detect_json_indent(text: str, default: int = 4) -> int:
     return default
 
 
-def tune_cyberpunk_user_settings_json(text: str, hw: Any) -> tuple[str, list[str]]:
+def tune_cyberpunk_user_settings_json(
+    text: str,
+    hw: Any,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+) -> tuple[str, list[str]]:
     """
     Tune Cyberpunk 2077 `UserSettings.json` for handhelds / <=20 W shared-TDP APUs,
-    synchronizing both `value` and `index` (`values.index(want)`, or `index=3` for dynamic `FSR4`).
+    synchronizing both `value` and `index` (`values.index(want)`, or dynamic `FSR4`
+    indices `2=Quality`, `3=Balanced`, `4=Performance`).
     Leaves desktop / high-TDP dGPU rigs untouched.
     """
+    preset_norm = parse_optimize_preset(preset)
     if not _is_handheld_or_low_tdp_apu(hw):
         return text, []
     try:
@@ -678,7 +1105,7 @@ def tune_cyberpunk_user_settings_json(text: str, hw: Any) -> tuple[str, list[str
     eol = "\r\n" if "\r\n" in text else "\n"
     had_nl = text.endswith("\n")
     indent = _detect_json_indent(text, default=4)
-    target_map = {name: (want, fb_idx) for name, want, fb_idx in _CYBERPUNK_HANDHELD_TARGETS}
+    target_map = {name: (want, fb_idx) for name, want, fb_idx in _cyberpunk_handheld_targets(preset_norm)}
     changes: list[str] = []
 
     for grp in doc["data"]:
@@ -809,8 +1236,12 @@ def _unquote_tok(raw_tok: str) -> str:
         return raw_tok.strip('"').strip("'")
 
 
-def tune_heroic_game_config_json(text: str) -> tuple[str, list[str]]:
+def tune_heroic_game_config_json(
+    text: str,
+    game_filters: list[str] | None = None,
+) -> tuple[str, list[str]]:
     """Disable `verboseLogs` and strip leftover `-benchmark` / `--launcher-skip` flags in Heroic `GamesConfig/*.json`."""
+    filters = parse_game_filter(game_filters) if game_filters else []
     try:
         doc = json.loads(text)
     except ValueError:
@@ -823,17 +1254,21 @@ def tune_heroic_game_config_json(text: str) -> tuple[str, list[str]]:
     indent = _detect_json_indent(text, default=2)
     changes: list[str] = []
 
-    entries: list[tuple[str, dict[str, Any]]] = []
+    entries: list[tuple[str, str, dict[str, Any]]] = []
     for k, v in doc.items():
         if isinstance(v, dict) and any(
             fld in v for fld in ("wineVersion", "verboseLogs", "launcherArgs", "targetExe", "winePrefix")
         ):
             label = os.path.basename(str(v.get("targetExe") or v.get("winePrefix") or k).rstrip("/\\")) or str(k)
-            entries.append((label, v))
+            blob = f"{k} {label} {v.get('winePrefix') or ''} {v.get('targetExe') or ''}"
+            entries.append((label, blob, v))
     if not entries and any(fld in doc for fld in ("wineVersion", "verboseLogs", "launcherArgs")):
-        entries.append(("game", doc))
+        blob = f"game {doc.get('winePrefix') or ''} {doc.get('targetExe') or ''}"
+        entries.append(("game", blob, doc))
 
-    for label, entry in entries:
+    for label, blob, entry in entries:
+        if filters and not matches_game_filter(blob, filters):
+            continue
         if entry.get("verboseLogs") is True:
             entry["verboseLogs"] = False
             changes.append(f"Heroic `{label}`: `verboseLogs` `true` -> `false`")
@@ -1141,8 +1576,12 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
     return cleaned, ["; ".join(notes)]
 
 
-def tune_localconfig_vdf(text: str) -> tuple[str, list[str]]:
+def tune_localconfig_vdf(
+    text: str,
+    game_filters: list[str] | None = None,
+) -> tuple[str, list[str]]:
     """Clean stale `~/lsfg`, `DISABLE_LSFG`, and `-benchmark` tokens across `localconfig.vdf`."""
+    filters = parse_game_filter(game_filters) if game_filters else []
     eol = "\r\n" if "\r\n" in text else "\n"
     had_nl = text.endswith("\n")
     lines = [ln.rstrip("\r") for ln in text.split("\n")]
@@ -1170,11 +1609,14 @@ def tune_localconfig_vdf(text: str) -> tuple[str, list[str]]:
 
         m_kv = re.match(r'^(\s*"LaunchOptions"\s+")((?:\\.|[^"\\])*)("\s*)$', ln)
         if m_kv:
+            appid = stack[-1] if stack else "app"
+            if filters and not matches_game_filter(str(appid or ""), filters):
+                out.append(ln)
+                continue
             raw_val = m_kv.group(2)
             unesc = raw_val.replace('\\"', '"').replace("\\\\", "\\")
             cleaned, diffs = clean_launch_option_string(unesc)
             if diffs:
-                appid = stack[-1] if stack else "app"
                 esc = cleaned.replace("\\", "\\\\").replace('"', '\\"')
                 out.append(f"{m_kv.group(1)}{esc}{m_kv.group(3)}")
                 changes.append(f"Steam app `{appid}` LaunchOptions: {diffs[0]}")
@@ -1256,6 +1698,52 @@ def _discover_cyberpunk_user_settings(home: Path, steam_libs: list[Path]) -> lis
     return found
 
 
+def _discover_gtav_settings_xml(home: Path, steam_libs: list[Path]) -> list[Path]:
+    """
+    Locate GTA V Enhanced `settings.xml` across Heroic prefixes and Steam `compatdata`
+    using explicit non-recursive paths only (never traverses `dosdevices/z:`),
+    deduplicating symlinked `pfx/` and `users/*` aliases via `.resolve()`.
+    """
+    rel_gta = "drive_c/users/steamuser/Documents/Rockstar Games/GTAV Enhanced/settings.xml"
+    raw_cands: list[Path] = [
+        home / "Games/Heroic/Prefixes/default/Grand Theft Auto V Enhanced/pfx" / rel_gta,
+        home / "Games/Heroic/Prefixes/default/Grand Theft Auto V Enhanced" / rel_gta,
+    ]
+    for pat in (
+        str(home / "Games/Heroic/Prefixes/*/Grand Theft Auto V*/pfx/drive_c/users/*/Documents/Rockstar Games/GTAV Enhanced/settings.xml"),
+        str(home / "Games/Heroic/Prefixes/*/Grand Theft Auto V*/drive_c/users/*/Documents/Rockstar Games/GTAV Enhanced/settings.xml"),
+        str(home / "Games/Heroic/Prefixes/*/*GTA*/pfx/drive_c/users/*/Documents/Rockstar Games/GTAV Enhanced/settings.xml"),
+        str(home / "Games/Heroic/Prefixes/*/*GTA*/drive_c/users/*/Documents/Rockstar Games/GTAV Enhanced/settings.xml"),
+    ):
+        for hit in sorted(glob.glob(pat)):
+            raw_cands.append(Path(hit))
+    for lib in steam_libs:
+        for appid in ("3240220", "271590"):
+            raw_cands.append(lib / "steamapps/compatdata" / appid / "pfx" / rel_gta)
+
+    found: list[Path] = []
+    seen_real: set[Path] = set()
+    for cand in raw_cands:
+        if cand.is_file():
+            real_p = cand.resolve()
+            if real_p not in seen_real:
+                seen_real.add(real_p)
+                found.append(cand)
+    return found
+
+
+def _optiscaler_game_match_blob(ini_p: Path, home: Path, steam_libs: list[Path]) -> str:
+    roots = [*(lib / "steamapps/common" for lib in steam_libs), home / "Games/Heroic"]
+    for root in roots:
+        try:
+            return ini_p.relative_to(root).as_posix()
+        except ValueError:
+            pass
+        try:
+            return ini_p.resolve().relative_to(root.resolve()).as_posix()
+        except (ValueError, OSError):
+            pass
+    return "/".join(ini_p.parts[-3:])
 _PRUNE_OPTISCALER_DIRS = frozenset({
     "prefixes",
     "compatdata",
@@ -1452,12 +1940,16 @@ def execute_local_optimize(
     home_dir: str | os.PathLike[str] | None = None,
     wineserver_running: bool | None = None,
     steam_running: bool | None = None,
+    preset: str | None = None,
+    game_filter: list[str] | tuple[str, ...] | str | None = None,
 ) -> dict[str, Any]:
     """
     Inspect and optionally optimize MAKO profiles, per-game graphics configs,
     and Steam launch options under `home_dir` (defaults to `Path.home()`).
     """
     selected = parse_optimize_only(only)
+    preset_norm = parse_optimize_preset(preset)
+    filters = parse_game_filter(game_filter)
     home = Path(home_dir) if home_dir else Path.home()
     steam_libs = _discover_steam_libraries(home)
 
@@ -1484,7 +1976,7 @@ def execute_local_optimize(
         if conf_p.is_file():
             raw = conf_p.read_bytes()
             txt = raw.decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_mako_conf_toml(txt, hw)
+            new_txt, diffs = tune_mako_conf_toml(txt, hw, preset=preset_norm, game_filters=filters)
             if diffs:
                 pending_writes.append((conf_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "mako-profiles"))
 
@@ -1499,86 +1991,104 @@ def execute_local_optimize(
             return found
 
         # RDR2
-        for p in find_compat("1174180", "drive_c/users/steamuser/Documents/Rockstar Games/Red Dead Redemption 2/Settings/system.xml"):
-            if is_anticheat_path(p):
-                continue
-            txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_rdr2_system_xml(txt, hw)
-            if diffs:
-                pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("rdr2", filters):
+            for p in find_compat("1174180", "drive_c/users/steamuser/Documents/Rockstar Games/Red Dead Redemption 2/Settings/system.xml"):
+                if is_anticheat_path(p):
+                    continue
+                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_rdr2_system_xml(txt, hw, preset=preset_norm)
+                if diffs:
+                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # Sekiro (BOM-less UTF-16LE preserved!)
-        for p in find_compat("814380", "drive_c/users/steamuser/AppData/Roaming/Sekiro/GraphicsConfig.xml"):
-            raw = p.read_bytes()
-            new_raw, diffs = tune_sekiro_graphics_xml_bytes(raw, hw)
-            if diffs:
-                pending_writes.append((p, new_raw, diffs, "games"))
+        if matches_game_filter("sekiro", filters):
+            for p in find_compat("814380", "drive_c/users/steamuser/AppData/Roaming/Sekiro/GraphicsConfig.xml"):
+                raw = p.read_bytes()
+                new_raw, diffs = tune_sekiro_graphics_xml_bytes(raw, hw, preset=preset_norm)
+                if diffs:
+                    pending_writes.append((p, new_raw, diffs, "games"))
 
         # The Witcher 3
-        for p in find_compat("292030", "drive_c/users/steamuser/Documents/The Witcher 3/dx12user.settings"):
-            txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_witcher3_dx12_settings(txt, hw)
-            if diffs:
-                pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("witcher3", filters):
+            for p in find_compat("292030", "drive_c/users/steamuser/Documents/The Witcher 3/dx12user.settings"):
+                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_witcher3_dx12_settings(txt, hw, preset=preset_norm)
+                if diffs:
+                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # Oblivion Remastered (UE5 Engine.ini + GameUserSettings.ini)
-        for rel_ob in (
-            "drive_c/users/steamuser/Documents/My Games/Oblivion Remastered/Saved/Config/Windows/Engine.ini",
-            "drive_c/users/steamuser/AppData/Local/OblivionRemastered/Saved/Config/Windows/Engine.ini",
-        ):
-            for p in find_compat("2623190", rel_ob):
-                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
-                new_txt, diffs = tune_oblivion_engine_ini(txt, hw)
-                if diffs:
-                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("oblivion", filters):
+            for rel_ob in (
+                "drive_c/users/steamuser/Documents/My Games/Oblivion Remastered/Saved/Config/Windows/Engine.ini",
+                "drive_c/users/steamuser/AppData/Local/OblivionRemastered/Saved/Config/Windows/Engine.ini",
+            ):
+                for p in find_compat("2623190", rel_ob):
+                    txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                    new_txt, diffs = tune_oblivion_engine_ini(txt, hw, preset=preset_norm)
+                    if diffs:
+                        pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
-        for rel_gus in (
-            "drive_c/users/steamuser/Documents/My Games/Oblivion Remastered/Saved/Config/Windows/GameUserSettings.ini",
-            "drive_c/users/steamuser/AppData/Local/OblivionRemastered/Saved/Config/Windows/GameUserSettings.ini",
-        ):
-            for p in find_compat("2623190", rel_gus):
-                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
-                new_txt, diffs = tune_oblivion_game_user_settings_ini(txt, hw)
-                if diffs:
-                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+            for rel_gus in (
+                "drive_c/users/steamuser/Documents/My Games/Oblivion Remastered/Saved/Config/Windows/GameUserSettings.ini",
+                "drive_c/users/steamuser/AppData/Local/OblivionRemastered/Saved/Config/Windows/GameUserSettings.ini",
+            ):
+                for p in find_compat("2623190", rel_gus):
+                    txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                    new_txt, diffs = tune_oblivion_game_user_settings_ini(txt, hw, preset=preset_norm)
+                    if diffs:
+                        pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # Cyberpunk 2077 (`UserSettings.json` - handheld / <=20 W APU profiles only)
-        for cp_p in _discover_cyberpunk_user_settings(home, steam_libs):
-            if is_anticheat_path(cp_p):
-                continue
-            txt = cp_p.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_cyberpunk_user_settings_json(txt, hw)
-            if diffs:
-                pending_writes.append((cp_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("cyberpunk", filters):
+            for cp_p in _discover_cyberpunk_user_settings(home, steam_libs):
+                if is_anticheat_path(cp_p):
+                    continue
+                txt = cp_p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_cyberpunk_user_settings_json(txt, hw, preset=preset_norm)
+                if diffs:
+                    pending_writes.append((cp_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+
+        # GTA V Enhanced (`settings.xml` across Heroic & Steam compatdata)
+        if matches_game_filter("gtav", filters):
+            for gta_p in _discover_gtav_settings_xml(home, steam_libs):
+                if is_anticheat_path(gta_p):
+                    continue
+                txt = gta_p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_gtav_settings_xml(txt, hw, preset=preset_norm)
+                if diffs:
+                    pending_writes.append((gta_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # God of War
-        for lib in steam_libs:
-            gow_p = lib / "steamapps/common/GodOfWar/settings.ini"
-            if gow_p.is_file():
-                txt = gow_p.read_bytes().decode("utf-8", errors="surrogateescape")
-                new_txt, diffs = tune_gow_settings_ini(txt, hw)
-                if diffs:
-                    pending_writes.append((gow_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("gow", filters):
+            for lib in steam_libs:
+                gow_p = lib / "steamapps/common/GodOfWar/settings.ini"
+                if gow_p.is_file():
+                    txt = gow_p.read_bytes().decode("utf-8", errors="surrogateescape")
+                    new_txt, diffs = tune_gow_settings_ini(txt, hw, preset=preset_norm)
+                    if diffs:
+                        pending_writes.append((gow_p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # Ghost of Tsushima (`user.reg` - guarded against active wineserver!)
-        for p in find_compat("2215430", "user.reg"):
-            txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_got_user_reg(txt, hw)
-            if diffs:
-                if ws_active:
-                    record_skip(f"Ghost of Tsushima `{p}`", p, "games", "`wineserver` is running", diffs)
-                else:
-                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("tsushima", filters):
+            for p in find_compat("2215430", "user.reg"):
+                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_got_user_reg(txt, hw, preset=preset_norm)
+                if diffs:
+                    if ws_active:
+                        record_skip(f"Ghost of Tsushima `{p}`", p, "games", "`wineserver` is running", diffs)
+                    else:
+                        pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
         # Nine Sols (`user.reg` - guarded against active wineserver!)
-        for p in find_compat("1809540", "user.reg"):
-            txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_ninesols_user_reg(txt, hw)
-            if diffs:
-                if ws_active:
-                    record_skip(f"Nine Sols `{p}`", p, "games", "`wineserver` is running", diffs)
-                else:
-                    pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
+        if matches_game_filter("ninesols", filters):
+            for p in find_compat("1809540", "user.reg"):
+                txt = p.read_bytes().decode("utf-8", errors="surrogateescape")
+                new_txt, diffs = tune_ninesols_user_reg(txt, hw)
+                if diffs:
+                    if ws_active:
+                        record_skip(f"Nine Sols `{p}`", p, "games", "`wineserver` is running", diffs)
+                    else:
+                        pending_writes.append((p, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "games"))
 
     # 3. Steam LaunchOptions hygiene (`userdata/*/config/localconfig.vdf` - guarded against running Steam!)
     if "launch-options" in selected:
@@ -1588,7 +2098,7 @@ def execute_local_optimize(
             if not vp.is_file():
                 continue
             txt = vp.read_bytes().decode("utf-8", errors="surrogateescape")
-            new_txt, diffs = tune_localconfig_vdf(txt)
+            new_txt, diffs = tune_localconfig_vdf(txt, game_filters=filters)
             if diffs:
                 if st_active:
                     record_skip(
@@ -1617,13 +2127,15 @@ def execute_local_optimize(
                     continue
                 seen_hcfg.add(real_hp)
                 txt = hp.read_bytes().decode("utf-8", errors="surrogateescape")
-                new_txt, diffs = tune_heroic_game_config_json(txt)
+                new_txt, diffs = tune_heroic_game_config_json(txt, game_filters=filters)
                 if diffs:
                     pending_writes.append((hp, new_txt.encode("utf-8", errors="surrogateescape"), diffs, "heroic"))
 
     # 5. Active OptiScaler.ini log & watermark hygiene (skips HelixSR-Scaler-backup/ and ~/Games/Heroic/ root)
     if "optiscaler-logs" in selected:
         for ini_p in _discover_active_optiscaler_inis(home, steam_libs):
+            if filters and not matches_game_filter(_optiscaler_game_match_blob(ini_p, home, steam_libs), filters):
+                continue
             raw = ini_p.read_bytes()
             new_raw, diffs = tune_optiscaler_ini_hygiene_bytes(raw)
             if diffs:
@@ -1637,6 +2149,8 @@ def execute_local_optimize(
     if dry_run or not pending_writes:
         return {
             "dry_run": dry_run,
+            "preset": preset_norm,
+            "game_filter": filters,
             "selected": sorted(selected),
             "backup_id": None,
             "changes": planned_changes,
@@ -1690,6 +2204,8 @@ def execute_local_optimize(
                 "backup_id": stamp,
                 "created_at": now.isoformat(timespec="seconds"),
                 "command": "optimize",
+                "preset": preset_norm,
+                "game_filter": filters,
                 "files": manifest_files,
             },
             indent=2,
@@ -1718,6 +2234,8 @@ def execute_local_optimize(
 
     return {
         "dry_run": False,
+        "preset": preset_norm,
+        "game_filter": filters,
         "selected": sorted(selected),
         "backup_id": stamp,
         "changes": planned_changes,
@@ -1802,6 +2320,8 @@ def run_optimize(
     rollback_id: str | None = None,
     batch_mode: bool = False,
     as_json: bool = False,
+    preset: str = DEFAULT_OPTIMIZE_PRESET,
+    game_filter: list[str] | tuple[str, ...] | str | None = None,
 ) -> int:
     """Execute `--list-backups`, `--rollback`, or hardware-aware `optimize` over SSH."""
     if list_backups:
@@ -1843,6 +2363,8 @@ def run_optimize(
         return 0
 
     parse_optimize_only(only)
+    preset_norm = parse_optimize_preset(preset)
+    filters = parse_game_filter(game_filter)
     hw_dict = hw if isinstance(hw, dict) else (asdict(hw) if hw is not None else {})
     res = _invoke_remote_optimizer(
         host,
@@ -1851,7 +2373,14 @@ def run_optimize(
         port,
         timeout,
         batch_mode,
-        {"action": "optimize", "hw": hw_dict, "only": only, "dry_run": dry_run},
+        {
+            "action": "optimize",
+            "hw": hw_dict,
+            "only": only,
+            "dry_run": dry_run,
+            "preset": preset_norm,
+            "game_filter": filters,
+        },
     )
 
     if as_json:
@@ -1859,7 +2388,17 @@ def run_optimize(
         return 0
 
     hw_name = hw_dict.get("display_name") or host
-    print(format_optimize_report(hw_name=hw_name, host=host, res=res, only=only, dry_run=dry_run))
+    print(
+        format_optimize_report(
+            hw_name=hw_name,
+            host=host,
+            res=res,
+            only=only,
+            dry_run=dry_run,
+            preset=preset_norm,
+            game_filter=filters,
+        )
+    )
     return 0
 
 
@@ -1888,9 +2427,15 @@ def format_optimize_report(
     res: dict[str, Any],
     only: str | None = None,
     dry_run: bool = False,
+    preset: str | None = None,
+    game_filter: list[str] | tuple[str, ...] | str | None = None,
 ) -> str:
     """Render a clear, non-contradictory terminal report for `steamos-tune optimize`."""
     selected = parse_optimize_only(only)
+    preset_norm = parse_optimize_preset(preset or res.get("preset"))
+    raw_gf = game_filter if game_filter is not None else res.get("game_filter")
+    filters = parse_game_filter(raw_gf) if raw_gf else []
+
     labels = [_SCOPE_LABELS[k] for k in VALID_OPTIMIZE_COMPONENTS if k in selected]
     if len(labels) == 1:
         scope_str = labels[0]
@@ -1899,7 +2444,10 @@ def format_optimize_report(
     else:
         scope_str = f"{', '.join(labels[:-1])}, and {labels[-1]}"
 
-    lines = [f"=== steamos-tune :: Optimization {'Plan' if dry_run else 'Report'} ({hw_name}) ==="]
+    meta_parts = [hw_name, f"preset: {preset_norm}"]
+    if filters:
+        meta_parts.append(f"games: {', '.join(filters)}")
+    lines = [f"=== steamos-tune :: Optimization {'Plan' if dry_run else 'Report'} ({' | '.join(meta_parts)}) ==="]
     changes = res.get("changes") or []
     skipped = res.get("skipped") or []
     skipped_details = res.get("skipped_details") or []
@@ -1958,6 +2506,8 @@ def _remote_entrypoint() -> int:
                     hw=payload.get("hw") or {},
                     only=payload.get("only"),
                     dry_run=bool(payload.get("dry_run")),
+                    preset=payload.get("preset"),
+                    game_filter=payload.get("game_filter"),
                 )
                 print(json.dumps(out))
                 return 0

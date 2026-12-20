@@ -1,13 +1,14 @@
 ---
 name: steamos-tune
 description: >-
-  End-to-end runbook for bootstrapping, auditing, updating, optimizing, and benchmarking
-  a Steam Deck (LCD or OLED) or SteamOS/Bazzite handheld over SSH. Use whenever the user
-  asks to set up or optimize a Steam Deck or SteamOS handheld, run steamos-tune
-  setup/optimize/update/audit workflows, install or troubleshoot Decky Loader plugins
-  (MAKO and HelixSR Manager), configure HLX FSR 4 Lite / OptiScaler, tune SteamOS
-  kernel/sysctl/Proton/NTSYNC, optimize installed Steam or Heroic games, or run
-  repeatable A/B game benchmarks.
+  End-to-end runbook for bootstrapping, auditing, updating, preset-optimizing, live
+  in-game testing, and A/B benchmarking a Steam Deck (LCD or OLED) or SteamOS/Bazzite
+  handheld over SSH. Use whenever the user asks to set up or optimize Steam Deck or
+  SteamOS handheld performance, run steamos-tune audit/setup/optimize/update/live
+  workflows, optimize AAA games to a performance/balanced/quality/battery goal, install
+  or troubleshoot Decky Loader plugins (MAKO and HelixSR Manager), configure HLX FSR 4
+  Lite / OptiScaler, tune SteamOS kernel/sysctl/Proton/NTSYNC, or remotely launch and
+  verify games in Gaming Mode.
 ---
 
 # Steam Deck & SteamOS Remote Optimization Runbook
@@ -26,17 +27,18 @@ Follow this measurement-driven workflow whenever working on a Steam Deck (LCD or
 
 ## 2. Turnkey CLI Workflows (`steamos-tune`)
 
-Run the zero-dependency CLI from the repo root ([`./steamos-tune`](../../../steamos-tune), package [`steamos_tune/`](../../../steamos_tune/cli.py)):
+Run the zero-dependency CLI from the repo root ([`./steamos-tune`](../../../steamos-tune), package [`steamos_tune/`](../../../steamos_tune/cli.py)) using `uv`:
 
 ```bash
 # Instant run via uv (no clone needed) or from repository root
 uvx --from git+https://github.com/xdanny/steamos-tune steamos-tune audit <deck@host> -i <key> --check-updates
-uv run steamos-tune audit <deck@host> -i <key> --check-updates  # or: ./steamos-tune <deck@host>
-uv run steamos-tune setup <deck@host> -i <key> --dry-run       # preview fresh-device bootstrap
-uv run steamos-tune setup <deck@host> -i <key>                 # install Decky + MAKO 3-layer + HelixSR + GE-Proton + sysctl
-uv run steamos-tune optimize <deck@host> -i <key> --dry-run    # preview hardware-aware MAKO & per-game tuning
-uv run steamos-tune optimize <deck@host> -i <key>              # apply tuning (supports --list-backups / --rollback <id>)
-uv run steamos-tune update <deck@host> -i <key> --dry-run      # preview incremental updates
+uv run steamos-tune audit <deck@host> -i <key> --check-updates                          # read-only baseline
+uv run steamos-tune setup <deck@host> -i <key> --dry-run                                # preview fresh-device bootstrap
+uv run steamos-tune setup <deck@host> -i <key> --set-default-proton                     # install Decky + MAKO + HelixSR + GE-Proton + sysctl
+uv run steamos-tune optimize <deck@host> -i <key> --preset balanced --dry-run           # preview preset tuning (performance|balanced|quality|battery)
+uv run steamos-tune optimize <deck@host> -i <key> --preset balanced [--game <filter>]   # apply tuning (supports --list-backups / --rollback <id>)
+uv run steamos-tune live <deck@host> -i <key> --sample 4                                # live mid-game HUD (NTSYNC/MAKO/FSR4/clocks/hogs/verdict)
+uv run steamos-tune update <deck@host> -i <key> --dry-run                               # preview incremental updates
 
 # Install globally on PATH with uv, or run the POSIX launcher directly
 uv tool install .
@@ -46,15 +48,73 @@ uv tool install .
 ```powershell
 # Windows (PowerShell)
 uv run steamos-tune audit <deck@host> -i <key> --check-updates
-.\steamos-tune.ps1 setup <deck@host> -i <key> --dry-run
-.\steamos-tune.ps1 optimize <deck@host> -i <key> --dry-run
+.\steamos-tune.ps1 optimize <deck@host> -i <key> --preset balanced --dry-run
+.\steamos-tune.ps1 live <deck@host> -i <key> --sample 4
 ```
 
-- Useful flags: `--bench-mako` (profiles MAKO FG GPU ms/frame at native resolution), `--markdown -o report.md`, `--json`, `--known-hosts`, `--no-root`, `--only <components>`, `--remove-conflicts`, `--set-default-proton`, `--rollback <backup-id>`, or env vars `DECK_HOST` / `DECK_KEY` / `DECK_KNOWN_HOSTS`.
+- Useful flags: `--preset {performance,balanced,quality,battery}`, `--game <filter>`, `--sample <0-30>` (on `live`), `--bench-mako`, `--markdown -o report.md`, `--json`, `--known-hosts`, `--no-root`, `--only <components>`, `--remove-conflicts`, `--set-default-proton`, `--rollback <backup-id>`, or env vars `DECK_HOST` / `DECK_KEY` / `DECK_KNOWN_HOSTS`.
 - **Exit codes:** `0` = healthy (`OK`/`INFO`/`WARN` only), `1` = at least one `ACTION` item found (not a crash!), `2` = SSH or collector error.
-- Review `ACTION` and `WARN` findings first: wiped `/etc/sysctl.d/` after SteamOS A/B updates, MAKO 3-layer version drift, HelixSR `OptiScaler.ini` resets (`Dx12Upscaler=dlss`), dead `plugin_loader.service`, or leftover `-benchmark` flags.
+- Review `ACTION` and `WARN` findings first: wiped `/etc/sysctl.d/` after SteamOS A/B updates, GPU/MCE faults, hidden Gamescope/MangoHud FPS caps, MAKO 3-layer version drift, HelixSR `OptiScaler.ini` resets (`Dx12Upscaler=dlss`), dead `plugin_loader.service`, or leftover `-benchmark` flags.
 
-## 3. Decky Loader & Plugin Upgrades
+## 3. Goal-Driven Game & MAKO Optimization (`--preset` & `--game`)
+
+Always ask or infer the user's actual priority before tuning their library, then pass `--preset` (and optionally `--game`) to `steamos-tune optimize` so **all** installed games match what they want:
+
+| `--preset` | User Goal | MAKO FG Profile | Game Upscaling & Detail Target |
+| --- | --- | --- | --- |
+| `performance` | Max FPS / 80-90 FPS smoothness in heavy AAA titles | `balanced @ flow_scale=0.7`, `anti_lag=true` | Performance upscaling (`FSR4=Performance (idx 4)`, Witcher 3 `FSR2Quality=3`, GoW `DLSSQuality=Performance`, Oblivion `sg.ResolutionQuality=50`, GTA V `fsr3Quality=3`), low shadows/SSR |
+| `balanced` *(default)* | Live-verified Steam Deck OLED sweet spot | `balanced @ flow_scale=0.8`, `anti_lag=true` | Balanced upscaling (`FSR4=Balanced (idx 3)`, Witcher 3 `FSR2Quality=2` + 8x AF, GoW `DLSSQuality=Balanced`, Ghost of Tsushima `AntilagMode=0` + `TextureQuality=2` + 8x AF, Oblivion `sg.ResolutionQuality=50` + `TextureQuality=2`, GTA V `TextureQuality=1` + 8x AF, RDR2 `waterReflectionSSR=false` + 8x AF) |
+| `quality` | Sharper image & higher detail | `balanced @ flow_scale=0.85`, `anti_lag=true` | Quality upscaling (`FSR4=Quality (idx 2)` + Medium shadows/LOD + 16x AF, Witcher 3 `FSR2Quality=1`, GoW `DLSSQuality=Quality` + Original shadows, Oblivion `sg.ResolutionQuality=65` + `ViewDistanceQuality=2`, GTA V `TextureQuality=2` + 16x AF) |
+| `battery` | Cool, quiet native play & longer battery life | Native (`frame_generation_enabled=false`) | Balanced upscaling + handheld-friendly low shadows/volumetrics while keeping V-Sync/in-game FG/anti-lag/log hygiene fixes clean |
+
+- Filter specific titles anytime with `--game <filter>` (repeatable or comma-separated case-insensitive substrings, e.g. `--game cyberpunk` or `--game rdr2,witcher3,gow,tsushima,oblivion,gtav,sekiro`).
+- Supported targets for `--only`: `mako-profiles,games,launch-options,heroic,optiscaler-logs`.
+- Every run creates a full snapshot under `~/.local/share/steamos-tune/backups/<backup-id>/` restorable with `optimize --rollback <backup-id|latest>`.
+
+## 4. Mandatory Live In-Game Testing Rule
+
+**NEVER assume config edits worked on disk alone.** Games, launchers, Proton prefixes, and Gamescope can silently reset settings, fail to map proxy DLLs, or enforce hidden frame caps. After ANY `setup` or `optimize` pass:
+
+1. **Launch each tuned game live in Game Mode** on the Deck / handheld.
+2. **Run `steamos-tune live <deck@host> --sample 4` mid-game** and verify ALL of the following:
+   - **`/dev/ntsync` active:** Open `/dev/ntsync` fd confirmed on the game PID.
+   - **MAKO FG active:** MAKO runtime-state JSON (resolved via Flatpak `NSpid` + `process_start_ticks` when needed) reports `frame_generation_active=true` (or disabled as intended on `--preset battery`) with the expected `effective_flow_scale` and no errors.
+   - **HLX FSR 4 Lite / OptiScaler mapped:** Proxy DLL (`dxgi.dll`/`winmm.dll`) and HLX FSR 4 modules appear in `/proc/<pid>/maps` (and `OptiScaler.log` if temporarily enabled).
+   - **No hidden FPS cap & healthy bottleneck verdict:** Gamescope `GAMESCOPE_FPS_LIMIT`, in-game caps, and GPU/CPU clocks match the expected target (`GPU-BOUND` / `BALANCED` rather than `CAP-LIMITED`).
+   - **Steam Performance Overlay (`mangoapp`) OFF:** Confirm `mangoapp` is not burning CPU (~6-15% overhead on 15 W APUs); use **MAKO's built-in overlay** to read both real and generated FPS cleanly.
+3. **Run built-in A/B benchmarks where available** (Cyberpunk 2077, Red Dead Redemption 2) after cold shader warm-up to prove real avg FPS and 1% low gains before signing off.
+
+## 5. Remote Gaming Mode Automation Playbook
+
+Battle-tested recipes for launching, driving, screenshotting, and verifying games remotely over SSH in Gaming Mode without dropping sessions:
+
+- **Launch Steam games reliably (NEVER bare `nohup ... &` over SSH, which drops on disconnect!):**
+  ```bash
+  systemd-run --user --collect /usr/bin/steam -ifrunning 'steam://rungameid/<appid>'
+  # The Witcher 3 (skip REDlauncher cleanly):
+  systemd-run --user --collect /usr/bin/steam -ifrunning 'steam://run/292030//--launcher-skip/'
+  ```
+- **Prevent screensaver / idle sleep during remote test runs:**
+  ```bash
+  systemd-inhibit --what=idle --who=steamos-tune --why="live test" sleep 300 &
+  DISPLAY=:0 xdotool mousemove_relative -- 2 0
+  ```
+- **Inspect live Gamescope state & capture screenshots:**
+  ```bash
+  DISPLAY=:0 xprop -root GAMESCOPE_FOCUSED_APP GAMESCOPE_FPS_LIMIT GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK
+  # Async screenshot flush -- always wait ~1.3s before reading/copying the PNG!
+  WAYLAND_DISPLAY=gamescope-0 gamescopectl screenshot /tmp/deck-shot.png && sleep 1.3
+  ```
+- **Local Steam CEF & Decky Loader RPC probes (`127.0.0.1` only -- never print/log auth tokens!):**
+  - Steam CEF debug targets: `curl -sf http://127.0.0.1:8080/json/list` (`SharedJSContext` exposes `settingsStore` for live Steam QAM/overlay inspection).
+  - Decky Loader WebSocket RPC auth token endpoint: `http://127.0.0.1:1337/auth/token` (keep tokens strictly in-process; never return or echo them in logs/JSON).
+- **Critical per-game & runtime gotchas:**
+  - **Cyberpunk 2077 `UserSettings.json`:** Dynamic `FSR4` option requires updating **BOTH** `value` AND `index` together (`Quality` = `2`, `Balanced` = `3`, `Performance` = `4`), otherwise the game ignores or reverts the preset.
+  - **OptiScaler `LogLevel`:** Scale is `0=Trace .. 4=Error`. Keep `LogToFile=false` and `LogLevel=3` (Warn/Error) for normal play to prevent multi-MB log I/O overhead; only flip `LogToFile=true` briefly when debugging DLL load.
+  - **Heroic `GamesConfig/*.json` typo:** Heroic spells environment variables as **`enviromentOptions`** (missing the `n`) -- preserve that exact key name when reading or editing Heroic game configs!
+  - **Flatpak PID namespaces (`NSpid`):** Games launched via Heroic Flatpak write their container-local PID into MAKO runtime-state filenames; match host `/proc/<pid>/status` `NSpid` entries + `process_start_ticks` (as `steamos-tune live` does automatically) instead of matching raw host PIDs.
+
+## 6. Decky Loader & Plugin Upgrades
 
 - **Ownership:** `~/homebrew/plugins/<Plugin>` (e.g. `/home/deck/homebrew/plugins/Mako`) and its `plugin.json` are `root:root`; inner files are `deck:deck`. Updating plugins requires `sudo` + `sudo systemctl restart plugin_loader.service`.
 - **Avoid conflicting layers:** Never run Decky LSFG-VK alongside MAKO, or Decky OptiScaler alongside HelixSR Manager. Never stack `~/lsfg` with `mako-run` in launch options.
@@ -64,7 +124,7 @@ uv run steamos-tune audit <deck@host> -i <key> --check-updates
   3. Pre-compile MAKO FG GPU shaders: `~/.local/share/mako-render/bin/mako-cli prepare-mako-fg` (eliminates first-launch hitches).
   4. Verify `~/.local/bin/mako-run` wrapper format matches the new plugin, run `mako-cli validate` and `mako-cli launch-profile -- <Game.exe>`, check `~/homebrew/logs/Mako/*.log` for clean load, and confirm `mako-vrr-lease --watch-flatpak` is running.
 
-## 4. OS, Kernel, Proton & NTSYNC Tuning
+## 7. OS, Kernel, Proton & NTSYNC Tuning
 
 - **VM sysctl (`/etc/sysctl.d/99-gaming.conf` -- no `steamos-readonly disable` needed):**
   ```ini
@@ -81,21 +141,15 @@ uv run steamos-tune audit <deck@host> -i <key> --check-updates
   `flatpak run --command=sh com.heroicgameslauncher.hgl -c 'cat "$XDG_CONFIG_HOME/heroic/tools/proton/GE-Proton-latest/version"'`.
 - **Flatpak Mesa & logging:** Update both `--user` and `--system` Flatpaks so Heroic receives the latest `org.freedesktop.Platform.GL.default` Mesa RADV. Disable Heroic `verboseLogs` per game.
 
-## 5. Optimizing Installed Games
+## 8. Per-Game Safety & A/B Benchmarking Methodology
 
 See [references/game-and-mako-tuning.md](./references/game-and-mako-tuning.md) for MAKO GPU benchmarks, HelixSR keys, and per-game config paths.
 - **Anti-cheat safety:** Never inject OptiScaler/HelixSR DLLs into online anti-cheat games (GameGuard, EAC, BattlEye).
 - **Display-aware MAKO targets:** Steam Deck **OLED (90 Hz)** pairs naturally with Adaptive 90 Hz (45->90 or 30->60 FPS); **LCD (60 Hz)** targets 60 Hz (30->60 FPS). Avoid conflicting Steam QAM frame caps with MAKO pacing.
-- **MAKO profile sweet spot on 15 W handhelds:** Avoid `quality @ flow_scale=1.0` (~4.1 ms/frame). Prefer `balanced @ flow_scale=0.8` (~2.8 ms/frame, -31% FG GPU cost) + `anti_lag = true`. Use `fg_motion_boost = "medium"` on heavy 3D games running <45 real FPS and `"off"` on 60-90 FPS titles. Keep Mapped Controls `"off"` by default.
 - **In-game hygiene:** Disable in-game Frame Generation (never double-FG with MAKO), double V-Sync, Motion Blur, and Film Grain (noise degrades MAKO FG optical flow). Detect BOM-less **UTF-16LE** XML configs (e.g. FromSoftware `GraphicsConfig.xml`) via `\x00` bytes and preserve encoding on write.
-
-## 6. Benchmarking & A/B Methodology
-
-1. **Always benchmark in Game Mode** (`steamosctl switch-to-game-mode`) under real Gamescope, keeping AC/battery power and Steam QAM TDP/frame-cap settings identical across runs.
-2. **Discard cold shader-cache runs:** Warm shaders once after any SteamOS, Mesa, Proton, or MAKO upgrade before recording A/B numbers.
-3. **Change one variable at a time** (Proton, MAKO FG mode, flow scale, Anti-Lag, CPU boost, or graphics setting).
-4. **Capture full telemetry dynamically:**
-   - Built-in benchmark avg/min/max FPS + frame-time CSV (`p50`, `p95`, `p99` / 1% lows), or MangoHud CSV logging for games without a built-in benchmark.
-   - Discover sensors dynamically (never hardcode `card0`/`hwmon7`): find `amdgpu` hwmon via `grep -l '^amdgpu$' /sys/class/hwmon/hwmon*/name` and log GPU clock, wattage, temp, `gpu_busy_percent`, and CPU clock every 2-4 s.
-   - Verify runtime state: MAKO `~/.config/mako-render/runtime-state/*.json` (`frame_generation_active`, `effective_flow_scale`, `error`), `OptiScaler.log` (`HLX-FSR-4 loaded`, `Render Resolution`), and `journalctl -k --since "<start>"` for `amdgpu` faults.
-5. **Clean up & re-verify:** Remove temporary `-benchmark` / `--launcher-skip` flags and re-run `./steamos-tune audit <deck@host> --check-updates` to confirm **`0 ACTION`**.
+- **A/B benchmark rules:**
+  1. **Always benchmark in Game Mode** (`steamosctl switch-to-game-mode`) under real Gamescope, keeping AC/battery power and Steam QAM TDP/frame-cap settings identical across runs, with Steam Performance Overlay (`mangoapp`) OFF.
+  2. **Discard cold shader-cache runs:** Warm shaders once after any SteamOS, Mesa, Proton, or MAKO upgrade before recording A/B numbers.
+  3. **Change one variable at a time** (Proton, `--preset`, MAKO FG mode, flow scale, Anti-Lag, CPU boost, or graphics setting).
+  4. **Capture full telemetry dynamically:** Use `steamos-tune live <host> --sample 4` mid-run plus built-in benchmark CSVs (Cyberpunk 2077, RDR2). Discover sensors dynamically (`grep -l '^amdgpu$' /sys/class/hwmon/hwmon*/name`) and check `journalctl -k --since "<start>"` for `amdgpu` faults.
+  5. **Clean up & re-verify:** Remove temporary `-benchmark` / `--launcher-skip` flags and re-run `steamos-tune audit <deck@host> --check-updates` to confirm **`0 ACTION`**.
