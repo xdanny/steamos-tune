@@ -894,31 +894,27 @@ def tune_optiscaler_ini_hygiene_bytes(raw: bytes) -> tuple[bytes, list[str]]:
 def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
     """
     Clean Steam LaunchOptions:
-      - Removes legacy `~/lsfg`, `DISABLE_LSFG`, `LSFG_*`, and leftover `-benchmark` / `--launcher-skip` flags.
+      - Removes legacy `~/lsfg`, `DISABLE_LSFG`, `ENABLE_LSFG`, `LSFG_*`, and leftover `-benchmark` / `--launcher-skip` flags.
       - Hoists misplaced `VAR=val` assignments appearing *after* wrappers (`mako-run`, `mangohud`,
         `gamescope`, `gamemoderun`, `lsfg`) and before `%command%` when not preceded by GNU `env`,
         preventing exit-127 launch failures.
+      - Stops both legacy-LSFG removal and env hoisting once a non-wrapper downstream executable
+        (e.g. `bash -c ...`, `sh`, `python3`, `flatpak`) is reached so its arguments stay intact.
     """
     if not lo or not lo.strip():
         return lo, []
 
     tokens = _RAW_TOK_RE.findall(lo.strip())
-    kept: list[str] = []
-    removed: list[str] = []
+    cmd_pos = next((i for i, t in enumerate(tokens) if _unquote_tok(t) == "%command%"), None)
+    if cmd_pos is not None:
+        prefix_toks = tokens[:cmd_pos]
+        suffix_toks = tokens[cmd_pos:]
+    else:
+        prefix_toks = tokens
+        suffix_toks = []
 
-    for rtok in tokens:
-        utok = _unquote_tok(rtok)
-        low = utok.lower()
-        if (
-            utok in ("~/lsfg", "$HOME/lsfg")
-            or low.endswith("/lsfg")
-            or low.startswith("disable_lsfg=")
-            or low.startswith("lsfg_")
-            or utok in ("-benchmark", "--launcher-skip")
-        ):
-            removed.append(rtok)
-        else:
-            kept.append(rtok)
+    kept_prefix: list[str] = []
+    removed: list[str] = []
 
     first_wrapper_idx: int | None = None
     first_wrapper_tok: str | None = None
@@ -927,71 +923,111 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
     env_expect_arg: str | None = None
     in_gamescope_opts = False
     gs_expect_arg = False
+    downstream_cmd_reached = False
     hoist_indices: list[int] = []
     hoisted_names: list[str] = []
 
-    for idx, rtok in enumerate(kept):
+    for rtok in prefix_toks:
+        if downstream_cmd_reached:
+            kept_prefix.append(rtok)
+            continue
+
         utok = _unquote_tok(rtok)
-        if utok == "%command%":
-            break
         if in_env_cmd and env_expect_arg == "req":
             env_expect_arg = None
+            kept_prefix.append(rtok)
             continue
         if in_env_cmd and env_expect_arg == "sig":
             env_expect_arg = None
             if re.fullmatch(r"[A-Z0-9_,]+", utok):
+                kept_prefix.append(rtok)
                 continue
 
         if in_gamescope_opts:
             if gs_expect_arg:
                 gs_expect_arg = False
+                kept_prefix.append(rtok)
                 continue
             if utok == "--":
                 in_gamescope_opts = False
+                kept_prefix.append(rtok)
                 continue
             if utok.startswith("-"):
+                if utok in ("-benchmark", "--launcher-skip"):
+                    removed.append(rtok)
+                    continue
                 if "=" not in utok and utok in _GAMESCOPE_ARG_OPTS:
                     gs_expect_arg = True
+                kept_prefix.append(rtok)
                 continue
             in_gamescope_opts = False
+
+        if not in_env_cmd and utok in ("-benchmark", "--launcher-skip"):
+            removed.append(rtok)
+            continue
+
+        low = utok.lower()
+        if utok in ("~/lsfg", "$HOME/lsfg") or low.endswith("/lsfg"):
+            in_env_cmd = False
+            env_opts_open = False
+            env_expect_arg = None
+            removed.append(rtok)
+            continue
 
         base = os.path.basename(utok.replace("\\", "/")).lower()
         if base == "env":
             in_env_cmd = True
             env_opts_open = True
             env_expect_arg = None
+            kept_prefix.append(rtok)
             continue
 
         if in_env_cmd and env_opts_open and utok.startswith("-"):
             if utok == "--":
                 env_opts_open = False
+                kept_prefix.append(rtok)
                 continue
             if utok == "-":
+                kept_prefix.append(rtok)
                 continue
             if utok.startswith("--"):
-                if "=" in utok:
-                    continue
-                if utok in _ENV_REQ_LONG_OPTS:
-                    env_expect_arg = "req"
-                elif utok in _ENV_OPT_SIG_LONG_OPTS:
-                    env_expect_arg = "sig"
+                if "=" not in utok:
+                    if utok in _ENV_REQ_LONG_OPTS:
+                        env_expect_arg = "req"
+                    elif utok in _ENV_OPT_SIG_LONG_OPTS:
+                        env_expect_arg = "sig"
+                kept_prefix.append(rtok)
                 continue
             for c_idx, ch in enumerate(utok[1:]):
                 if ch in _ENV_SHORT_ARG_OPTS:
                     if c_idx == len(utok) - 2:
                         env_expect_arg = "req"
                     break
+            kept_prefix.append(rtok)
             continue
 
         # POSIX shell only treats words starting with an UNQUOTED `NAME=` prefix as env assignments;
-        # outer-quoted tokens like `'FOO=bar exec "$@"'` or `"FOO=1"` are literal command/arg words.
+        # outer-quoted tokens like `'DISABLE_LSFG=1 exec "$@"'` or `"FOO=1"` are literal words.
+        if _ENV_ASSIGN_RE.match(rtok):
+            var_low = rtok.split("=", 1)[0].lower()
+            if var_low in ("disable_lsfg", "enable_lsfg") or var_low.startswith("lsfg_"):
+                if in_env_cmd:
+                    env_opts_open = False
+                removed.append(rtok)
+                continue
+            if in_env_cmd:
+                env_opts_open = False
+                kept_prefix.append(rtok)
+                continue
+            if first_wrapper_idx is not None:
+                hoist_indices.append(len(kept_prefix))
+                hoisted_names.append(rtok.split("=", 1)[0] + "=...")
+            kept_prefix.append(rtok)
+            continue
+
         if in_env_cmd and _ENV_ASSIGN_RE.match(utok):
             env_opts_open = False
-            continue
-        if not in_env_cmd and _ENV_ASSIGN_RE.match(rtok):
-            if first_wrapper_idx is not None:
-                hoist_indices.append(idx)
-                hoisted_names.append(rtok.split("=", 1)[0] + "=...")
+            kept_prefix.append(rtok)
             continue
 
         in_env_cmd = False
@@ -999,33 +1035,46 @@ def clean_launch_option_string(lo: str) -> tuple[str, list[str]]:
         env_expect_arg = None
         if base in _KNOWN_LAUNCH_WRAPPERS:
             if first_wrapper_idx is None:
-                first_wrapper_idx = idx
+                first_wrapper_idx = len(kept_prefix)
                 first_wrapper_tok = rtok
             if base == "gamescope":
                 in_gamescope_opts = True
                 gs_expect_arg = False
+            kept_prefix.append(rtok)
             continue
 
         # Allow simple wrapper flags (e.g. `mangohud --dlsym`) while still in the wrapper chain
         if first_wrapper_idx is not None and utok.startswith("-"):
+            kept_prefix.append(rtok)
             continue
 
         # Reached a non-wrapper downstream executable (e.g. `bash -c ...`, `flatpak`, `python3`):
-        # stop hoisting so arguments to that executable are never mutated!
-        break
+        # stop both legacy-LSFG removal and env hoisting for all its arguments!
+        downstream_cmd_reached = True
+        kept_prefix.append(rtok)
+
+    kept_suffix: list[str] = []
+    if suffix_toks:
+        kept_suffix.append(suffix_toks[0])
+        for rtok in suffix_toks[1:]:
+            if _unquote_tok(rtok) in ("-benchmark", "--launcher-skip"):
+                removed.append(rtok)
+            else:
+                kept_suffix.append(rtok)
 
     if hoist_indices and first_wrapper_idx is not None:
         hoist_set = set(hoist_indices)
-        hoisted_toks = [kept[i] for i in hoist_indices]
-        kept = (
-            kept[:first_wrapper_idx]
+        hoisted_toks = [kept_prefix[i] for i in hoist_indices]
+        kept_prefix = (
+            kept_prefix[:first_wrapper_idx]
             + hoisted_toks
-            + [kept[i] for i in range(first_wrapper_idx, len(kept)) if i not in hoist_set]
+            + [kept_prefix[i] for i in range(first_wrapper_idx, len(kept_prefix)) if i not in hoist_set]
         )
 
     if not removed and not hoist_indices:
         return lo, []
 
+    kept = kept_prefix + kept_suffix
     if kept == ["%command%"]:
         cleaned = ""
     else:

@@ -172,13 +172,26 @@ class TestOptimizerTransformers(unittest.TestCase):
         self.assertIn('"WINEDLLOVERRIDES=\\"dxgi=n,b\\" mesa_glthread=true ~/.local/bin/mako-run %command% -dx12"', out)
         self.assertIn('"~/.local/bin/mako-run env -u LD_PRELOAD WINEDLLOVERRIDES=\\"dxgi=n,b\\" %command%"', out)
 
-        # Codex P2 regression: downstream executable arguments (e.g. `bash -c 'FOO=bar exec "$@"'`) must NEVER be hoisted!
+        # Codex P2 regression: downstream executable arguments (e.g. `bash -c 'FOO=bar exec "$@"'` or `'DISABLE_LSFG=1 exec "$@"'`) must NEVER be hoisted or stripped!
         bash_lo = 'mako-run bash -c \'FOO=bar exec "$@"\' -- %command%'
         self.assertEqual(optimizer.clean_launch_option_string(bash_lo), (bash_lo, []))
+        bash_lsfg = 'mako-run bash -c \'DISABLE_LSFG=1 exec "$@"\' -- %command%'
+        self.assertEqual(optimizer.clean_launch_option_string(bash_lsfg), (bash_lsfg, []))
+        bash_lsfg_unq = "mako-run bash -c DISABLE_LSFG=1 -- %command%"
+        self.assertEqual(optimizer.clean_launch_option_string(bash_lsfg_unq), (bash_lsfg_unq, []))
         bash_unq = "mako-run bash -c FOO=bar -- %command%"
         self.assertEqual(optimizer.clean_launch_option_string(bash_unq), (bash_unq, []))
         quoted_cmd = 'mako-run "FOO=1" %command%'
         self.assertEqual(optimizer.clean_launch_option_string(quoted_cmd), (quoted_cmd, []))
+        # Unquoted leading `DISABLE_LSFG=1 ~/lsfg %command%` strips both legacy tokens cleanly
+        self.assertEqual(
+            optimizer.clean_launch_option_string("DISABLE_LSFG=1 ~/lsfg %command%"),
+            ("", ["removed `DISABLE_LSFG=1, ~/lsfg`"]),
+        )
+        self.assertEqual(
+            optimizer.clean_launch_option_string("DISABLE_LSFG=1 ENABLE_LSFG=0 ~/lsfg %command% -dx12"),
+            ("%command% -dx12", ["removed `DISABLE_LSFG=1, ENABLE_LSFG=0, ~/lsfg`"]),
+        )
         # Legacy `~/lsfg` before `VAR=val` removes `~/lsfg` cleanly leaving `VAR=val` at the front
         self.assertEqual(
             optimizer.clean_launch_option_string('~/lsfg WINEDLLOVERRIDES="dxgi=n,b" %command%'),
