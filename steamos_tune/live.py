@@ -789,9 +789,10 @@ game_pid = selected_candidate[1] if selected_candidate else None
 # 3. Sample APU telemetry + per-thread CPU over the requested window
 
 gpu = find_amdgpu()
+t_tasks0 = time.monotonic()
 tasks0 = task_ticks(game_pid) if game_pid else {}
 busy_s, clk_s, pwr_s = [], [], []
-end = t_snap0 + SAMPLE
+end = t_tasks0 + SAMPLE
 while True:
     if gpu:
         b = read_int(gpu["dev"] + "/gpu_busy_percent")
@@ -807,7 +808,9 @@ while True:
     if SAMPLE <= 0 or now >= end:
         break
     time.sleep(min(0.1, end - now))
-dt = time.monotonic() - t_snap0 if SAMPLE > 0 else 0.0
+t_snap1 = time.monotonic()
+dt = t_snap1 - t_snap0 if SAMPLE > 0 else 0.0
+dt_tasks = t_snap1 - t_tasks0 if SAMPLE > 0 else 0.0
 cpu1 = parse_proc_stat_cpu(read_text("/proc/stat", 65536))
 tasks1 = task_ticks(game_pid) if game_pid else {}
 
@@ -862,11 +865,11 @@ if game_pid:
                 exe_dir = genv.get("STEAM_COMPAT_INSTALL_PATH") or None
 
         threads = []
-        if dt > 0:
+        if dt_tasks > 0:
             for tid, (tcomm, t1) in tasks1.items():
                 prev = tasks0.get(tid)
                 if prev is not None and t1 >= prev[1]:
-                    threads.append({"name": tcomm, "cpu_pct": cpu_pct(t1 - prev[1], dt, CLK_TCK)})
+                    threads.append({"name": tcomm, "cpu_pct": cpu_pct(t1 - prev[1], dt_tasks, CLK_TCK)})
             threads.sort(key=lambda t: -(t["cpu_pct"] or 0.0))
 
         ntsync_active, ntsync_source = None, None
