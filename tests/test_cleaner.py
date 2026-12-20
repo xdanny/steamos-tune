@@ -12,13 +12,22 @@ from unittest import mock
 from steamos_tune import cleaner
 
 
-def _build_binary_shortcuts_vdf(entries: list[tuple[int, str]]) -> bytes:
-    """Build a minimal Valve binary `shortcuts.vdf` payload with `(u32_appid, appname)` entries."""
+def _build_binary_shortcuts_vdf(
+    entries: list[tuple[int, str] | tuple[int, str, str, str]],
+) -> bytes:
+    """Build a minimal Valve binary `shortcuts.vdf` payload with `(u32_appid, appname[, exe, launch_opts])`."""
     buf = bytearray(b"\x00shortcuts\x00")
-    for idx, (appid, name) in enumerate(entries):
+    for idx, item in enumerate(entries):
+        appid, name = item[0], item[1]
+        exe = item[2] if len(item) > 2 else ""
+        launch_opts = item[3] if len(item) > 3 else ""
         buf.extend(b"\x00" + str(idx).encode("utf-8") + b"\x00")
         buf.extend(b"\x02appid\x00" + struct.pack("<I", appid & 0xFFFFFFFF))
         buf.extend(b"\x01AppName\x00" + name.encode("utf-8") + b"\x00")
+        if exe:
+            buf.extend(b"\x01Exe\x00" + exe.encode("utf-8") + b"\x00")
+        if launch_opts:
+            buf.extend(b"\x01LaunchOptions\x00" + launch_opts.encode("utf-8") + b"\x00")
         buf.append(0x08)
     buf.extend(b"\x08\x08")
     return bytes(buf)
@@ -445,6 +454,80 @@ class TestCleanerFilesystemSafety(unittest.TestCase):
             self.assertTrue(steam_backed.is_dir())
             self.assertTrue((heroic_latest / "proton").is_file())
             self.assertTrue(steam_newest.is_dir())
+
+    def test_quoted_proton_folder_with_spaces_in_localconfig_and_shortcuts_and_proc_steam_root_canonicalization(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            real_steam = home / ".local/share/Steam"
+            steam_ct = real_steam / "compatibilitytools.d"
+            p_newest = steam_ct / "GE-Proton11-19"
+            p_backed_vdf = steam_ct / "GE-Proton10-1"
+            p_backed_sc = steam_ct / "GE-Proton10-2"
+            p_active_proc = steam_ct / "GE-Proton10-3"
+            p_unused = steam_ct / "GE-Proton9-20"
+            for d in (p_newest, p_backed_vdf, p_backed_sc, p_active_proc, p_unused):
+                d.mkdir(parents=True)
+                (d / "proton").write_bytes(b"P" * 1024)
+
+            dot_steam = home / ".steam"
+            dot_steam.mkdir(parents=True)
+            steam_root_alias = dot_steam / "root"
+            spaced_alias_vdf = steam_ct / "Proton pinned"
+            spaced_alias_sc = steam_ct / "Proton shortcut custom"
+            try:
+                steam_root_alias.symlink_to(real_steam, target_is_directory=True)
+                spaced_alias_vdf.symlink_to("GE-Proton10-1", target_is_directory=True)
+                spaced_alias_sc.symlink_to("GE-Proton10-2", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"OS symlink privilege unavailable: {exc}")
+
+            # 1. localconfig.vdf VDF-escaped quoted path containing spaces: `".../compatibilitytools.d/Proton pinned/proton" run %command%`
+            lc_vdf = real_steam / "userdata/12345/config/localconfig.vdf"
+            lc_vdf.parent.mkdir(parents=True)
+            vdf_runner = (steam_ct / "Proton pinned/proton").as_posix()
+            lc_vdf.write_text(
+                '"UserLocalConfigStore"\n{\n  "apps"\n  {\n    "1091500"\n    {\n'
+                f'      "LaunchOptions" "\\"{vdf_runner}\\" run %command%"\n'
+                "    }\n  }\n}\n",
+                encoding="utf-8",
+            )
+
+            # 2. Binary shortcuts.vdf referencing quoted Proton folder with spaces
+            sc_vdf = real_steam / "userdata/12345/config/shortcuts.vdf"
+            sc_runner = (steam_ct / "Proton shortcut custom/proton").as_posix()
+            sc_vdf.write_bytes(
+                _build_binary_shortcuts_vdf([(2554764693, "Spaced Game", '"/games/g.exe"', f'"{sc_runner}" run %command%')])
+            )
+
+            # 3. Running `/proc/*/cmdline` process invoked via `~/.steam/root/compatibilitytools.d/GE-Proton10-3/proton`!
+            proc_argv = [
+                [
+                    (steam_root_alias / "compatibilitytools.d/GE-Proton10-3/proton").as_posix(),
+                    "waitforexitandrun",
+                    "/games/active.exe",
+                ]
+            ]
+
+            res = cleaner.execute_local_clean(
+                only="protons",
+                apply=True,
+                home_dir=home,
+                steam_running=False,
+                run_flatpak=False,
+                running_argv=proc_argv,
+            )
+            self.assertEqual(res["errors"], [])
+            # ONLY truly unreferenced `GE-Proton9-20` is deleted!
+            self.assertFalse(p_unused.exists())
+            self.assertEqual(res["categories"]["protons"]["item_count"], 1)
+
+            # Spaced aliases, their backing directories, and the `~/.steam/root`-invoked active Proton ALL survive!
+            self.assertTrue(os.path.islink(spaced_alias_vdf))
+            self.assertTrue(p_backed_vdf.is_dir())
+            self.assertTrue(os.path.islink(spaced_alias_sc))
+            self.assertTrue(p_backed_sc.is_dir())
+            self.assertTrue(p_active_proc.is_dir())
+            self.assertTrue(p_newest.is_dir())
 
     def test_existing_empty_unmounted_mountpoint_dir_preserves_offline_library_shadercaches(self) -> None:
         with tempfile.TemporaryDirectory() as td:

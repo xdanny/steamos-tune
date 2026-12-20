@@ -135,11 +135,12 @@ def _is_proc_running(exact_name: str) -> bool:
         return False
 
 
-def _collect_running_cmdlines() -> str:
+def _read_proc_argv_lists() -> list[list[str]]:
+    """Read null-separated `/proc/<pid>/cmdline` argv token lists for the current user."""
     if os.name == "nt" or not Path("/proc").is_dir():
-        return ""
+        return []
     my_uid = os.getuid() if hasattr(os, "getuid") else None
-    chunks: list[str] = []
+    out: list[list[str]] = []
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -149,13 +150,16 @@ def _collect_running_cmdlines() -> str:
                 if my_uid is not None and os.stat(pdir).st_uid != my_uid:
                     continue
                 raw = (pdir / "cmdline").read_bytes()
-                if raw:
-                    chunks.append(raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore"))
+                if not raw:
+                    continue
+                argv = [tok.decode("utf-8", errors="ignore") for tok in raw.split(b"\x00") if tok]
+                if argv:
+                    out.append(argv)
             except OSError:
                 continue
     except OSError:
         pass
-    return "\n".join(chunks).lower()
+    return out
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -260,7 +264,7 @@ def _parse_text_vdf(vdf_text: str) -> dict[str, Any]:
     if not vdf_text:
         return {}
     toks = [
-        ("STR", m.group(1)) if m.group(1) is not None else (m.group(2), m.group(2))
+        ("STR", re.sub(r'\\(["\\])', r"\1", m.group(1))) if m.group(1) is not None else (m.group(2), m.group(2))
         for m in re.finditer(r'//[^\r\n]*|"((?:\\.|[^"\\])*)"|([{}])', vdf_text)
         if m.group(1) is not None or m.group(2) is not None
     ]
@@ -292,10 +296,10 @@ def _parse_text_vdf(vdf_text: str) -> dict[str, Any]:
     return tree
 
 
-def parse_binary_shortcuts_appids(raw: bytes) -> set[str]:
-    """Extract unsigned 32-bit non-Steam shortcut AppIDs (and rungameids) from binary `shortcuts.vdf`."""
+def parse_binary_shortcuts_entries(raw: bytes) -> list[dict[str, Any]]:
+    """Parse entries (`appid`, `rungameid`, `exe`, `launch_options`) from binary `shortcuts.vdf`."""
     if not raw:
-        return set()
+        return []
     n = len(raw)
 
     def rcstr(pos: int) -> tuple[str, int]:
@@ -339,9 +343,9 @@ def parse_binary_shortcuts_appids(raw: bytes) -> set[str]:
     root, _ = rmap(0)
     smap = next((v for k, v in root.items() if k.lower() == "shortcuts" and isinstance(v, dict)), None)
     if smap is None:
-        return set()
+        return []
 
-    appids: set[str] = set()
+    entries: list[dict[str, Any]] = []
     for entry in smap.values():
         if not isinstance(entry, dict):
             continue
@@ -352,9 +356,23 @@ def parse_binary_shortcuts_appids(raw: bytes) -> set[str]:
             aid_u32 = int(raw_aid) & 0xFFFFFFFF
         elif isinstance(raw_aid, str) and raw_aid.strip().lstrip("-").isdigit():
             aid_u32 = int(raw_aid.strip()) & 0xFFFFFFFF
+        entries.append({
+            "appid_u32": aid_u32,
+            "rungameid": ((aid_u32 << 32) | 0x02000000) if aid_u32 else 0,
+            "exe": str(ci.get("exe") or "").strip(),
+            "launch_options": str(ci.get("launchoptions") or "").strip(),
+        })
+    return entries
+
+
+def parse_binary_shortcuts_appids(raw: bytes) -> set[str]:
+    """Extract unsigned 32-bit non-Steam shortcut AppIDs (and rungameids) from binary `shortcuts.vdf`."""
+    appids: set[str] = set()
+    for ent in parse_binary_shortcuts_entries(raw):
+        aid_u32 = int(ent.get("appid_u32") or 0)
         if aid_u32:
             appids.add(str(aid_u32))
-            appids.add(str((aid_u32 << 32) | 0x02000000))
+            appids.add(str(ent["rungameid"]))
     return appids
 
 
@@ -554,12 +572,168 @@ def _read_compat_tool_identifiers(pdir: Path, home_real: Path | None = None) -> 
     return ids
 
 
+_PROTON_STORE_SEGMENT_RE = re.compile(
+    r"^(.*?/(?:compatibilitytools\.d|tools/proton)/([^/]+))(?:/|$)"
+    r"|^((?:compatibilitytools\.d|tools/proton)/([^/]+))(?:/|$)"
+)
+_PROTON_STANDALONE_TOKEN_RE = re.compile(
+    r"\b(GE-Proton[A-Za-z0-9._-]+|Proton-[A-Za-z0-9._-]+|[A-Za-z0-9._-]+-Proton[A-Za-z0-9._-]*)\b",
+    re.I,
+)
+
+
+def _expand_home_in_path_str(raw_part: str, home: Path) -> str:
+    s = raw_part.strip()
+    home_str = str(home)
+    if s.startswith("~/") or s.startswith("~\\"):
+        return home_str + "/" + s[2:]
+    if s.startswith("$HOME/") or s.startswith("$HOME\\"):
+        return home_str + "/" + s[6:]
+    if s.startswith("${HOME}/") or s.startswith("${HOME}\\"):
+        return home_str + "/" + s[8:]
+    return s
+
+
+def _extract_proton_runners_from_unquoted_arg(
+    raw_arg: str,
+    home: Path,
+) -> list[tuple[str, Path | None]]:
+    """
+    Extract `(dir_name, runner_dir_path_or_None)` pairs from a single unquoted argument
+    (preserving spaces inside `dir_name`, e.g. `.../compatibilitytools.d/Proton pinned/proton`).
+    Also splits `KEY=VAL1:VAL2` environment assignments such as `STEAM_COMPAT_TOOL_PATHS=...`.
+    """
+    candidates = [raw_arg]
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw_arg):
+        val = raw_arg.split("=", 1)[1].strip().strip('"').strip("'")
+        candidates.append(val)
+        for sub in re.split(r":(?![/\\])", val):
+            if sub.strip():
+                candidates.append(sub.strip())
+    elif ":" in raw_arg and not re.match(r"^[A-Za-z]:[/\\]", raw_arg):
+        for sub in re.split(r":(?![/\\])", raw_arg):
+            if sub.strip():
+                candidates.append(sub.strip())
+
+    found: list[tuple[str, Path | None]] = []
+    for cand in candidates:
+        exp = _expand_home_in_path_str(cand, home)
+        norm = exp.replace("\\", "/")
+        m = _PROTON_STORE_SEGMENT_RE.match(norm)
+        if not m:
+            # Also search anywhere inside `norm` if prefixed by flags like `--proton=/path/...`
+            idx = min(
+                (i for i in (norm.find("compatibilitytools.d/"), norm.find("tools/proton/")) if i >= 0),
+                default=-1,
+            )
+            if idx < 0:
+                continue
+            prefix_start = norm.rfind("=", 0, idx)
+            sub_norm = norm[prefix_start + 1 :] if prefix_start >= 0 else norm
+            m = _PROTON_STORE_SEGMENT_RE.match(sub_norm)
+            if not m:
+                continue
+        if m.group(1) is not None:
+            runner_str, dir_name = m.group(1), m.group(2)
+            is_abs = runner_str.startswith("/") or bool(re.match(r"^[A-Za-z]:/", runner_str))
+            found.append((dir_name, Path(runner_str) if is_abs else None))
+        elif m.group(3) is not None:
+            found.append((m.group(4), None))
+    return found
+
+
+def _extract_proton_refs_from_shell_text(
+    text: str,
+    home: Path,
+    ref_names: set[str],
+    ref_paths: set[Path],
+) -> None:
+    """
+    Parse shell command text (`LaunchOptions`, `shortcuts.vdf` `Exe` / `LaunchOptions`)
+    using `shlex.split` + quoted-segment fallback so Proton folder names containing spaces
+    (e.g. `".../compatibilitytools.d/Proton pinned/proton" run %command%`) are preserved intact.
+    """
+    if not text or not text.strip():
+        return
+
+    unquoted_tokens: list[str] = []
+    # Always inspect quoted segments verbatim first (handles Windows backslashes & unbalanced trailing text)
+    for qm in re.finditer(r'"([^"]+)"|\'([^\']+)\'', text):
+        qval = qm.group(1) if qm.group(1) is not None else qm.group(2)
+        if qval:
+            unquoted_tokens.append(qval)
+    try:
+        unquoted_tokens.extend(shlex.split(text, posix=True))
+    except ValueError:
+        for um in re.finditer(r"(?:compatibilitytools\.d|tools[/\\]proton)[/\\]([^/\\\"'\s:;]+)", text):
+            ref_names.update(_normalize_proton_token(um.group(1)))
+
+    for tok in unquoted_tokens:
+        for dir_name, runner_dir in _extract_proton_runners_from_unquoted_arg(tok, home):
+            ref_names.update(_normalize_proton_token(dir_name))
+            if runner_dir is not None:
+                ref_paths.add(runner_dir)
+                try:
+                    ref_paths.add(Path(os.path.realpath(str(runner_dir))))
+                except OSError:
+                    pass
+
+    for sm in _PROTON_STANDALONE_TOKEN_RE.finditer(text):
+        ref_names.update(_normalize_proton_token(sm.group(1)))
+
+
+def _collect_running_proton_refs(
+    home: Path,
+    argv_lists: list[list[str]],
+) -> tuple[set[str], set[Path], set[Path]]:
+    """
+    Extract `(active_names, active_canonical_keys, active_real_paths)` from `/proc/*/cmdline`
+    null-separated argv lists, canonicalizing parent symlinks (e.g. `~/.steam/root` -> `~/.local/share/Steam`).
+    """
+    active_names: set[str] = set()
+    active_keys: set[Path] = set()
+    active_reals: set[Path] = set()
+
+    def _record_runner(dir_name: str, runner_dir: Path | None) -> None:
+        active_names.update(_normalize_proton_token(dir_name))
+        if runner_dir is not None:
+            active_keys.add(_canonical_entry_path(runner_dir))
+            try:
+                active_reals.add(Path(os.path.realpath(str(runner_dir))))
+                active_reals.add(runner_dir.resolve(strict=False))
+            except OSError:
+                pass
+
+    for argv in argv_lists:
+        for arg in argv:
+            if not arg:
+                continue
+            direct_hits = _extract_proton_runners_from_unquoted_arg(arg, home)
+            for dir_name, runner_dir in direct_hits:
+                _record_runner(dir_name, runner_dir)
+            if not direct_hits and ('"' in arg or "'" in arg or " " in arg) and (
+                "compatibilitytools.d" in arg or "tools/proton" in arg or "tools\\proton" in arg
+            ):
+                tmp_names: set[str] = set()
+                tmp_paths: set[Path] = set()
+                _extract_proton_refs_from_shell_text(arg, home, tmp_names, tmp_paths)
+                active_names.update(tmp_names)
+                for tp in tmp_paths:
+                    active_keys.add(_canonical_entry_path(tp))
+                    try:
+                        active_reals.add(Path(os.path.realpath(str(tp))))
+                    except OSError:
+                        pass
+
+    return active_names, active_keys, active_reals
+
+
 def _collect_referenced_protons(home: Path, steam_roots: list[Path]) -> tuple[set[str], set[Path]]:
     """
     Collect all Proton tool names and resolved paths referenced across:
       1. Steam `config/config.vdf` (`CompatToolMapping`)
       2. Steam `userdata/*/config/localconfig.vdf` (`CompatToolMapping` & `LaunchOptions`)
-      3. Steam `userdata/*/config/shortcuts.vdf` (`LaunchOptions`)
+      3. Steam `userdata/*/config/shortcuts.vdf` (`Exe` & `LaunchOptions`)
       4. Heroic `GamesConfig/*.json` and `config.json` (`wineVersion`, `defaultWine`)
     """
     ref_names: set[str] = set()
@@ -577,10 +751,7 @@ def _collect_referenced_protons(home: Path, steam_roots: list[Path]) -> tuple[se
                             if str(ek).lower() == "name" and isinstance(ev, str) and ev.strip():
                                 ref_names.update(_normalize_proton_token(ev))
             elif kl == "launchoptions" and isinstance(v, str) and v.strip():
-                for m in re.finditer(r"(?:compatibilitytools\.d|tools/proton)/([^/\"'\s:;]+)", v):
-                    ref_names.update(_normalize_proton_token(m.group(1)))
-                for m in re.finditer(r"\b([A-Za-z0-9._-]*Proton[A-Za-z0-9._-]*)\b", v, re.I):
-                    ref_names.update(_normalize_proton_token(m.group(1)))
+                _extract_proton_refs_from_shell_text(v, home, ref_names, ref_paths)
             elif isinstance(v, dict):
                 walk_vdf_for_compat(v)
 
@@ -602,11 +773,19 @@ def _collect_referenced_protons(home: Path, steam_roots: list[Path]) -> tuple[se
             scp = Path(sc_str)
             if scp.is_file():
                 try:
-                    sc_txt = scp.read_bytes().decode("utf-8", errors="ignore")
-                    for m in re.finditer(r"(?:compatibilitytools\.d|tools/proton)/([^/\"'\s:;\x00]+)", sc_txt):
-                        ref_names.update(_normalize_proton_token(m.group(1)))
-                    for m in re.finditer(r"\b([A-Za-z0-9._-]*Proton[A-Za-z0-9._-]*)\b", sc_txt, re.I):
-                        ref_names.update(_normalize_proton_token(m.group(1)))
+                    raw_sc = scp.read_bytes()
+                    sc_entries = parse_binary_shortcuts_entries(raw_sc)
+                    for scent in sc_entries:
+                        for fld in ("exe", "launch_options"):
+                            fval = scent.get(fld)
+                            if isinstance(fval, str) and fval:
+                                _extract_proton_refs_from_shell_text(fval, home, ref_names, ref_paths)
+                    if not sc_entries:
+                        for chunk in raw_sc.split(b"\x00"):
+                            if b"compatibilitytools.d" in chunk or b"tools/proton" in chunk or b"Proton" in chunk:
+                                _extract_proton_refs_from_shell_text(
+                                    chunk.decode("utf-8", errors="ignore"), home, ref_names, ref_paths
+                                )
                 except OSError:
                     pass
 
@@ -800,6 +979,7 @@ def execute_local_clean(
     home_dir: str | os.PathLike[str] | None = None,
     steam_running: bool | None = None,
     run_flatpak: bool = True,
+    running_argv: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     """
     Inspect (default dry-run, `apply=False`) or clean (`apply=True`) user-space
@@ -905,7 +1085,8 @@ def execute_local_clean(
     # 2. `protons` (unreferenced custom Protons across Steam & Heroic)
     if "protons" in selected:
         ref_names, ref_paths = _collect_referenced_protons(home, steam_roots)
-        running_cmdlines = _collect_running_cmdlines()
+        argv_lists = _read_proc_argv_lists() if running_argv is None else running_argv
+        active_proc_names, active_proc_keys, active_proc_reals = _collect_running_proton_refs(home, argv_lists)
         ref_paths_resolved = {p.resolve(strict=False) for p in ref_paths}
         ref_paths_canonical = {_canonical_entry_path(p) for p in ref_paths}
 
@@ -965,13 +1146,8 @@ def execute_local_clean(
                             or (entry in ref_paths)
                             or (entry_key in ref_paths_canonical)
                             or ("latest" in entry.name.lower())
-                            or (
-                                running_cmdlines
-                                and (
-                                    str(entry).lower() in running_cmdlines
-                                    or str(entry_key).lower() in running_cmdlines
-                                )
-                            )
+                            or (alias_ids & active_proc_names)
+                            or (entry_key in active_proc_keys)
                         ):
                             _record_protected_symlink_targets(entry)
                     continue
@@ -1007,10 +1183,10 @@ def execute_local_clean(
                     or (not os.path.islink(entry) and entry_real in ref_paths_resolved)
                 ):
                     reasons.append("referenced by Steam/Heroic config")
-                if running_cmdlines and (
-                    str(entry).lower() in running_cmdlines
-                    or str(entry_key).lower() in running_cmdlines
-                    or (not os.path.islink(entry) and str(entry_real).lower() in running_cmdlines)
+                if (
+                    (own_ids & active_proc_names)
+                    or (entry_key in active_proc_keys)
+                    or (not os.path.islink(entry) and entry_real in active_proc_reals)
                 ):
                     reasons.append("active in running process")
 
