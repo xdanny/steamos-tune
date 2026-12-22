@@ -75,9 +75,10 @@ NATIVE_WRAPPER_COMMS = frozenset({
     "python", "python3", "sh", "bash", "dash", "zsh", "env", "proton", "wine", "wine64",
     "wine-preloader", "wine64-preloader", "wineserver", "gamescope", "gamescope-wl",
     "gamescopereaper", "mangoapp", "mangohud", "gamemoderun", "gamemoded", "mako-run",
-    "lsfg", "timeout", "sleep", "cat", "tee", "xdg-dbus-proxy", "gameoverlayui",
-    "zenity", "umu-run", "heroic", "legendary", "gogdl", "nile", "flatpak",
-    "flatpak-session-helper", "bwrap-wrapper", "capsule-capture-libs", "timidity",
+    "mako-fg-host", "mako-cli", "lsfg", "timeout", "sleep", "cat", "tee", "xdg-dbus-proxy",
+    "gameoverlayui", "zenity", "umu-run", "umu-launcher", "heroic", "legendary", "gogdl",
+    "nile", "comet", "flatpak", "flatpak-spawn", "flatpak-session-helper", "bwrap-wrapper",
+    "capsule-capture-libs", "timidity",
 })
 
 NATIVE_WRAPPER_PREFIXES = (
@@ -348,7 +349,7 @@ def _candidate_matches_focused_app(env, focused_app):
         return False
     focus_s = str(focus_int)
     env = env or {}
-    for key in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID"):
+    for key in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID", "SteamOverlayGameId", "UMU_STEAM_GAME_ID"):
         raw = str(env.get(key) or "").strip()
         if not raw or raw == "0":
             continue
@@ -361,17 +362,48 @@ def _candidate_matches_focused_app(env, focused_app):
     return False
 
 
+# Page thresholds (assuming 4 KiB pages) for distinguishing a tiny native launcher helper
+# daemon from an actual game process when Gamescope focus matches a non-Steam shortcut.
+_TINY_NATIVE_RSS_PAGES = 32768     # ~128 MiB
+_PROTON_OVERRIDE_MIN_PAGES = 16384  # ~64 MiB
+
+
+def _has_steam_appid(env):
+    env = env or {}
+    for key in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID", "SteamOverlayGameId", "UMU_STEAM_GAME_ID"):
+        raw = str(env.get(key) or "").strip()
+        if raw and raw != "0":
+            return True
+    return False
+
+
 def select_game_candidate(candidates, focused_app=None):
     """
     Choose the active game from `(rss, pid, kind, env)` candidates.
 
     Prefers candidates matching Gamescope's `focused_app` (when set and not Steam UI `769`),
-    falling back to largest RSS (tie-broken by PID).
+    falling back to largest RSS (tie-broken by PID). If `focused_app` only matched tiny
+    native helper process(es) (e.g. a launcher sidecar carrying a non-Steam shortcut AppID
+    while the actual Proton `.exe` runs inside a Flatpak sandbox that strips `SteamAppId`),
+    unattributed Proton `.exe` candidates with substantially larger RSS are included too.
     """
     if not candidates:
         return None
     focused = [c for c in candidates if _candidate_matches_focused_app(c[3], focused_app)]
-    pool = focused or list(candidates)
+    if focused:
+        focused_max_rss = max(c[0] for c in focused)
+        if all(c[2] == "native" and c[0] < _TINY_NATIVE_RSS_PAGES for c in focused):
+            unattributed_proton = [
+                c for c in candidates
+                if c[2] == "proton"
+                and not _has_steam_appid(c[3])
+                and c[0] >= max(_PROTON_OVERRIDE_MIN_PAGES, focused_max_rss * 4)
+            ]
+            pool = focused + unattributed_proton
+        else:
+            pool = focused
+    else:
+        pool = list(candidates)
     pool.sort(key=lambda c: (-c[0], c[1]))
     return pool[0]
 

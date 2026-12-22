@@ -634,12 +634,11 @@ def format_live_verify_reminder(host: str) -> str:
     )
 
 
-def _bash_mako_user_block(mako_ver: str, command_name: str = "update") -> list[str]:
+def _bash_mako_stage_block(mako_ver: str) -> list[str]:
     mako_ver = re.sub(r"^(?:plugin-|render-)?v*", "", mako_ver)
     mako_url = f"https://github.com/eugeniosegala/MAKO/releases/download/plugin-v{mako_ver}/MAKO-Decky-v{mako_ver}.zip"
     return [
-        f'echo "--- Staging MAKO v{mako_ver} & installing Renderer + Flatpak layer ---"',
-        '[ -d "$HOME/.config/mako-render" ] && cp -a "$HOME/.config/mako-render" "$BAK/mako-render-config" || true',
+        f'echo "--- Staging MAKO v{mako_ver} ---"',
         f'curl -fL --retry 3 -o "$STAGE/downloads/MAKO-Decky-v{mako_ver}.zip" {shlex.quote(mako_url)}',
         'rm -rf "$STAGE/Mako" "$STAGE/mako_tmp" && mkdir -p "$STAGE/mako_tmp"',
         f'unzip -q "$STAGE/downloads/MAKO-Decky-v{mako_ver}.zip" -d "$STAGE/mako_tmp/"',
@@ -651,6 +650,15 @@ def _bash_mako_user_block(mako_ver: str, command_name: str = "update") -> list[s
         '  done',
         '  rm -rf "$STAGE/mako_tmp"',
         'fi',
+    ]
+
+
+def _bash_mako_user_block(mako_ver: str, command_name: str = "update") -> list[str]:
+    mako_ver = re.sub(r"^(?:plugin-|render-)?v*", "", mako_ver)
+    return [
+        f'echo "--- Installing MAKO Renderer v{mako_ver} + Flatpak layer ---"',
+        '[ -d "$HOME/.config/mako-render" ] && cp -a "$HOME/.config/mako-render" "$BAK/mako-render-config" || true',
+        *_bash_mako_stage_block(mako_ver),
         'python3 - <<\'PY\'',
         'import sys, types, logging, json, os',
         'logging.basicConfig(level=logging.INFO)',
@@ -859,6 +867,8 @@ def build_update_plan(
         "user_steps": [],
         "root_steps": [],
         "mako_target": None,
+        "mako_update_decky": False,
+        "mako_update_renderer": False,
         "helix_mgr_target": None,
         "ge_proton_target": None,
         "optiscaler_fix_paths": [],
@@ -878,18 +888,44 @@ def build_update_plan(
         cur_p = (mako.get("plugin_version") or "").lstrip("v")
         cur_r = (mako.get("renderer_version") or "").lstrip("v")
         latest_m = re.sub(r"^(?:plugin-|render-)?v*", "", up_mako.get("version") or "") or None
-        if latest_m and (
-            _norm_ver(latest_m) > _norm_ver(cur_p)
-            or _norm_ver(latest_m) > _norm_ver(cur_r)
-            or (cur_p and (not cur_r or _norm_ver(cur_p) != _norm_ver(cur_r)))
-        ):
-            plan["mako_target"] = latest_m
-            plan["regenerate_mako_run"] = True
-            plan["user_steps"].append(
-                f"Install MAKO Renderer v{latest_m} + refresh Flatpak VulkanLayer + pre-compile shaders + regenerate `~/.local/bin/mako-run`"
+        need_decky = bool(latest_m and (not cur_p or _norm_ver(latest_m) > _norm_ver(cur_p)))
+        # Never downgrade a newer locally-installed Decky plugin; sync Renderer up to the highest version.
+        renderer_target = latest_m
+        if cur_p and (not renderer_target or _norm_ver(cur_p) > _norm_ver(renderer_target)):
+            renderer_target = cur_p
+        need_renderer = bool(
+            renderer_target
+            and (
+                not cur_r
+                or _norm_ver(renderer_target) > _norm_ver(cur_r)
+                or (need_decky and _norm_ver(cur_r) != _norm_ver(renderer_target))
             )
-            plan["root_steps"].append(f"Update MAKO Decky plugin ({cur_p or 'missing'} -> {latest_m})")
-            plan["restart_decky"] = True
+        )
+        if need_decky or need_renderer:
+            target_m = latest_m if need_decky else renderer_target
+            plan["mako_target"] = target_m
+            plan["mako_update_decky"] = need_decky
+            plan["mako_update_renderer"] = need_renderer
+            if need_renderer:
+                plan["regenerate_mako_run"] = True
+                plan["user_steps"].append(
+                    f"Install MAKO Renderer v{target_m} + refresh Flatpak VulkanLayer + pre-compile shaders + regenerate `~/.local/bin/mako-run`"
+                )
+            elif need_decky:
+                plan["user_steps"].append(f"Download & stage MAKO Decky plugin v{target_m}")
+                if mako.get("shaders_state") != "ready":
+                    plan["prepare_mako_shaders"] = True
+                    plan["user_steps"].append("Pre-compile MAKO FG GPU shaders (`mako-cli prepare-mako-fg`)")
+                heroic_rt = data.get("flatpak", {}).get("heroic_runtime_branch")
+                if heroic_rt and heroic_rt not in (mako.get("flatpak_branches") or []):
+                    plan["refresh_mako_flatpak"] = True
+                    plan["user_steps"].append(f"Install/refresh MAKO Flatpak VulkanLayer for runtime `{heroic_rt}`")
+                if _mako_run_needs_regen(mako):
+                    plan["regenerate_mako_run"] = True
+                    plan["user_steps"].append("Regenerate `~/.local/bin/mako-run` launch wrapper via MAKO `ConfigurationService`")
+            if need_decky:
+                plan["root_steps"].append(f"Update MAKO Decky plugin ({cur_p or 'missing'} -> {target_m})")
+                plan["restart_decky"] = True
         else:
             if mako.get("shaders_state") != "ready":
                 plan["prepare_mako_shaders"] = True
@@ -987,15 +1023,22 @@ def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None)
         lines += _bash_ge_proton_block(ge_tag)
 
     mako_ver = plan.get("mako_target")
-    if mako_ver:
+    mako_do_renderer = plan.get("mako_update_renderer", bool(mako_ver))
+    mako_do_decky = plan.get("mako_update_decky", bool(mako_ver))
+    if mako_ver and mako_do_renderer:
         lines += _bash_mako_user_block(mako_ver, command_name="update")
     else:
+        if mako_ver and mako_do_decky:
+            lines += _bash_mako_stage_block(mako_ver)
         if plan.get("prepare_mako_shaders"):
             lines.append('"$HOME/.local/share/mako-render/bin/mako-cli" prepare-mako-fg || true')
         if plan.get("refresh_mako_flatpak"):
             lines += _bash_mako_refresh_flatpak_block()
         if plan.get("regenerate_mako_run"):
-            lines += _bash_mako_regenerate_wrapper_block(prefer_staged=False, command_name="update")
+            lines += _bash_mako_regenerate_wrapper_block(
+                prefer_staged=bool(mako_ver and mako_do_decky),
+                command_name="update",
+            )
 
     hm_ver = plan.get("helix_mgr_target")
     if hm_ver:
@@ -1025,7 +1068,7 @@ def _build_remote_user_script(plan: dict[str, Any], gh_token: str | None = None)
             'mkdir -p "$BAK"',
             'echo "=== steamos-tune: root update pass ==="',
         ]
-        if mako_ver:
+        if mako_ver and mako_do_decky:
             root_lines += _bash_mako_root_block(mako_ver)
         if hm_ver:
             root_lines += _bash_helix_root_block(hm_ver)
