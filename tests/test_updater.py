@@ -171,6 +171,81 @@ class TestUpdaterPlanAndQuoting(unittest.TestCase):
         self.assertNotIn("'$HOME", expr2)
         self.assertTrue(expr3.startswith("'"))
 
+    def test_mako_renderer_only_lag_skips_decky_root_update_and_sudo(self) -> None:
+        data = copy.deepcopy(self.data)
+        data["mako"]["plugin_version"] = "5.9.0"
+        data["mako"]["renderer_version"] = "5.8.0"
+        upstream = copy.deepcopy(self.upstream)
+        upstream["mako"] = {"version": "5.9.0"}
+
+        plan = updater.build_update_plan(data, self.hw, upstream)
+        self.assertEqual(plan["mako_target"], "5.9.0")
+        self.assertTrue(plan["mako_update_renderer"])
+        self.assertFalse(plan["mako_update_decky"])
+        self.assertEqual(plan["root_steps"], [])
+        self.assertFalse(plan["restart_decky"])
+        self.assertFalse(plan["update_system_flatpaks"])
+
+        script = updater._build_remote_user_script(plan)
+        self.assertIn("InstallationService().install()", script)
+        self.assertNotIn("Deploying MAKO Decky plugin", script)
+        self.assertNotIn('cat > "$WORK/update_root.sh"', script)
+
+        # Even if another root step (sysctl) is required, update_root.sh must NOT redeploy MAKO Decky
+        data_sys = copy.deepcopy(data)
+        data_sys["tuning"]["sysctl"]["vm.swappiness"] = "60"
+        plan_sys = updater.build_update_plan(data_sys, self.hw, upstream)
+        self.assertTrue(plan_sys["restore_sysctl"])
+        self.assertFalse(plan_sys["mako_update_decky"])
+        self.assertFalse(plan_sys["restart_decky"])
+        self.assertFalse(any("MAKO Decky" in s for s in plan_sys["root_steps"]))
+        script_sys = updater._build_remote_user_script(plan_sys)
+        self.assertNotIn("Deploying MAKO Decky plugin", script_sys)
+        self.assertIn("vm.swappiness=10", script_sys)
+
+        # Works even when upstream check is absent/offline (syncs Renderer to newer local Decky plugin)
+        plan_offline = updater.build_update_plan(data, self.hw, {})
+        self.assertEqual(plan_offline["mako_target"], "5.9.0")
+        self.assertTrue(plan_offline["mako_update_renderer"])
+        self.assertFalse(plan_offline["mako_update_decky"])
+        self.assertEqual(plan_offline["root_steps"], [])
+
+    def test_mako_decky_only_lag_stages_plugin_without_reinstalling_renderer(self) -> None:
+        data = copy.deepcopy(self.data)
+        data["mako"]["plugin_version"] = "5.5.0"
+        data["mako"]["renderer_version"] = "5.8.0"
+
+        plan = updater.build_update_plan(data, self.hw, self.upstream)
+        self.assertEqual(plan["mako_target"], "5.8.0")
+        self.assertTrue(plan["mako_update_decky"])
+        self.assertFalse(plan["mako_update_renderer"])
+        self.assertTrue(plan["regenerate_mako_run"])
+        self.assertTrue(plan["restart_decky"])
+        self.assertTrue(any("5.5.0 -> 5.8.0" in s for s in plan["root_steps"]))
+
+        script = updater._build_remote_user_script(plan)
+        self.assertIn("MAKO-Decky-v5.8.0.zip", script)
+        self.assertNotIn("InstallationService().install()", script)
+        self.assertIn("staged_first", script)
+        self.assertIn("Regenerated", script)
+        self.assertIn("Deploying MAKO Decky plugin v5.8.0", script)
+
+        bash_cmd = _find_bash_runner()
+        if bash_cmd:
+            p = subprocess.run([*bash_cmd, "-n"], input=script.encode("utf-8"), capture_output=True)
+            self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", errors="replace"))
+
+    def test_mako_newer_local_version_is_never_downgraded(self) -> None:
+        data = copy.deepcopy(self.data)
+        data["mako"]["plugin_version"] = "5.9.0"
+        data["mako"]["renderer_version"] = "5.9.0"
+
+        plan = updater.build_update_plan(data, self.hw, self.upstream)  # upstream=5.8.0
+        self.assertIsNone(plan["mako_target"])
+        self.assertFalse(plan["mako_update_decky"])
+        self.assertFalse(plan["mako_update_renderer"])
+        self.assertEqual(plan["root_steps"], [])
+
 
 class TestOptiScalerRepairAndBashValidation(unittest.TestCase):
     def test_repair_optiscaler_ini_preserves_crlf_and_lf_and_handles_dx11(self) -> None:

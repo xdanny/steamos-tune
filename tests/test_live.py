@@ -158,6 +158,15 @@ class TestLiveParsers(unittest.TestCase):
         self.assertIsNone(cls(["/usr/bin/timidity", "-iA"], steam_env))
         self.assertIsNone(cls(["/usr/lib/pressure-vessel/from-host/bin/pv-adverb"], steam_env))
         self.assertIsNone(cls(["/usr/bin/steam-runtime-launcher-service"], steam_env))
+        # Heroic GOG service (`comet`), MAKO frame-gen host, and Flatpak/UMU helpers are never the game
+        for wrapper in (
+            "/app/bin/comet",
+            "/home/deck/.local/share/mako-render/bin/mako-fg-host",
+            "/home/deck/.local/share/mako-render/bin/mako-cli",
+            "/usr/bin/flatpak-spawn",
+            "/usr/bin/umu-launcher",
+        ):
+            self.assertIsNone(cls([wrapper], {"SteamAppId": "4052902241"}), wrapper)
         # Native Linux game: requires a non-zero SteamAppId / SteamGameId
         self.assertEqual(cls(["/home/deck/.local/share/Steam/steamapps/common/Hades II/Hades2"], steam_env), "native")
         self.assertEqual(cls(["./HollowKnight.x86_64"], {"SteamGameId": "367520"}), "native")
@@ -501,6 +510,24 @@ class TestLiveCliAndCollector(unittest.TestCase):
         self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=1593500)[1], 2002)
         # Focused non-Steam shortcut 32-bit AppID matches 64-bit SteamGameId
         self.assertEqual(live.select_game_candidate([bg_big, fg_shortcut], focused_app=4052902241)[1], 3003)
+        # Heroic/UMU overrides SteamAppId to the upstream Protonfixes ID (1091500) while keeping the
+        # shortcut's 64-bit GameID in SteamOverlayGameId / UMU_STEAM_GAME_ID -> must still match focused_app!
+        fg_umu = (
+            250000,
+            3004,
+            "proton",
+            {
+                "SteamAppId": "1091500",
+                "SteamGameId": "1091500",
+                "STEAM_COMPAT_APP_ID": "1091500",
+                "SteamOverlayGameId": str((4052902241 << 32) | 0x02000000),
+                "UMU_STEAM_GAME_ID": str((4052902241 << 32) | 0x02000000),
+            },
+        )
+        self.assertEqual(live.select_game_candidate([bg_big, fg_umu], focused_app=4052902241)[1], 3004)
+        # Even if a tiny native helper also carries SteamAppId=4052902241, UMU game matches focused_app and wins by RSS
+        tiny_helper = (2560, 3005, "native", {"SteamAppId": "4052902241"})
+        self.assertEqual(live.select_game_candidate([tiny_helper, fg_umu], focused_app=4052902241)[1], 3004)
         # Steam UI (769) or unknown focus falls back to largest RSS
         self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=769)[1], 1001)
         self.assertEqual(live.select_game_candidate([bg_big, fg_small], focused_app=None)[1], 1001)
@@ -508,6 +535,40 @@ class TestLiveCliAndCollector(unittest.TestCase):
         default_pfx = live.normalized_wineprefix({}, "/home/deck")
         self.assertEqual(default_pfx, live.normalized_wineprefix({"WINEPREFIX": "/home/deck/.wine/"}, "/home/deck"))
         self.assertNotEqual(default_pfx, live.normalized_wineprefix({"WINEPREFIX": "/home/deck/Games/Other"}, "/home/deck"))
+
+    def test_select_game_candidate_prefers_unattributed_flatpak_proton_over_tiny_native_helper(self) -> None:
+        # Unknown 10 MB native sidecar inherits shortcut AppID while Flatpak strips it from Cyberpunk2077.exe
+        tiny_sidecar = (2560, 69743, "native", {"SteamAppId": "4052902241"})
+        flatpak_cp2077 = (1500000, 69945, "proton", {"WINEPREFIX": "/home/deck/Games/Heroic/Prefixes/default/Cyberpunk 2077/pfx"})
+        self.assertEqual(
+            live.select_game_candidate([tiny_sidecar, flatpak_cp2077], focused_app=4052902241)[1],
+            69945,
+        )
+        # STEAM_COMPAT_APP_ID="0" also counts as unattributed
+        flatpak_zero = (1500000, 69946, "proton", {"STEAM_COMPAT_APP_ID": "0"})
+        self.assertEqual(
+            live.select_game_candidate([tiny_sidecar, flatpak_zero], focused_app=4052902241)[1],
+            69946,
+        )
+        # Focused small native Steam indie game still wins over a background Proton game
+        # both with a different SteamAppId AND with no Steam IDs at all (Codex P2 regression)
+        small_native_game = (12800, 5001, "native", {"SteamAppId": "999999"})
+        bg_steam_proton = (1000000, 5002, "proton", {"SteamAppId": "1091500"})
+        bg_unattributed_proton = (1000000, 5003, "proton", {"WINEPREFIX": "/home/deck/Games/Heroic/Prefixes/default/Bg/pfx"})
+        self.assertEqual(
+            live.select_game_candidate([small_native_game, bg_steam_proton], focused_app=999999)[1],
+            5001,
+        )
+        self.assertEqual(
+            live.select_game_candidate([small_native_game, bg_unattributed_proton], focused_app=999999)[1],
+            5001,
+        )
+        # Focused substantial native non-Steam game (>= 64 MiB RSS) still wins over an unattributed Proton process
+        big_native_game = (80000, 6001, "native", {"SteamAppId": "4052902241"})
+        self.assertEqual(
+            live.select_game_candidate([big_native_game, flatpak_cp2077], focused_app=4052902241)[1],
+            6001,
+        )
 
 
 if __name__ == "__main__":
