@@ -912,7 +912,10 @@ def build_update_plan(
                     f"Install MAKO Renderer v{target_m} + refresh Flatpak VulkanLayer + pre-compile shaders + regenerate `~/.local/bin/mako-run`"
                 )
             elif need_decky:
-                plan["user_steps"].append(f"Download & stage MAKO Decky plugin v{target_m}")
+                plan["regenerate_mako_run"] = True
+                plan["user_steps"].append(
+                    f"Download & stage MAKO Decky plugin v{target_m} + regenerate `~/.local/bin/mako-run`"
+                )
                 if mako.get("shaders_state") != "ready":
                     plan["prepare_mako_shaders"] = True
                     plan["user_steps"].append("Pre-compile MAKO FG GPU shaders (`mako-cli prepare-mako-fg`)")
@@ -920,9 +923,6 @@ def build_update_plan(
                 if heroic_rt and heroic_rt not in (mako.get("flatpak_branches") or []):
                     plan["refresh_mako_flatpak"] = True
                     plan["user_steps"].append(f"Install/refresh MAKO Flatpak VulkanLayer for runtime `{heroic_rt}`")
-                if _mako_run_needs_regen(mako):
-                    plan["regenerate_mako_run"] = True
-                    plan["user_steps"].append("Regenerate `~/.local/bin/mako-run` launch wrapper via MAKO `ConfigurationService`")
             if need_decky:
                 plan["root_steps"].append(f"Update MAKO Decky plugin ({cur_p or 'missing'} -> {target_m})")
                 plan["restart_decky"] = True

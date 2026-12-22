@@ -219,12 +219,15 @@ class TestUpdaterPlanAndQuoting(unittest.TestCase):
         self.assertEqual(plan["mako_target"], "5.8.0")
         self.assertTrue(plan["mako_update_decky"])
         self.assertFalse(plan["mako_update_renderer"])
+        self.assertTrue(plan["regenerate_mako_run"])
         self.assertTrue(plan["restart_decky"])
         self.assertTrue(any("5.5.0 -> 5.8.0" in s for s in plan["root_steps"]))
 
         script = updater._build_remote_user_script(plan)
         self.assertIn("MAKO-Decky-v5.8.0.zip", script)
         self.assertNotIn("InstallationService().install()", script)
+        self.assertIn("staged_first", script)
+        self.assertIn("Regenerated", script)
         self.assertIn("Deploying MAKO Decky plugin v5.8.0", script)
 
         bash_cmd = _find_bash_runner()
