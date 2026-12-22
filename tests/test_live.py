@@ -550,14 +550,20 @@ class TestLiveCliAndCollector(unittest.TestCase):
             live.select_game_candidate([tiny_sidecar, flatpak_zero], focused_app=4052902241)[1],
             69946,
         )
-        # Focused small native Steam indie game still wins over a background Proton game with a DIFFERENT AppID
+        # Focused small native Steam indie game still wins over a background Proton game
+        # both with a different SteamAppId AND with no Steam IDs at all (Codex P2 regression)
         small_native_game = (12800, 5001, "native", {"SteamAppId": "999999"})
         bg_steam_proton = (1000000, 5002, "proton", {"SteamAppId": "1091500"})
+        bg_unattributed_proton = (1000000, 5003, "proton", {"WINEPREFIX": "/home/deck/Games/Heroic/Prefixes/default/Bg/pfx"})
         self.assertEqual(
             live.select_game_candidate([small_native_game, bg_steam_proton], focused_app=999999)[1],
             5001,
         )
-        # Focused substantial native game (>= 128 MiB RSS) still wins over an unattributed Proton process
+        self.assertEqual(
+            live.select_game_candidate([small_native_game, bg_unattributed_proton], focused_app=999999)[1],
+            5001,
+        )
+        # Focused substantial native non-Steam game (>= 64 MiB RSS) still wins over an unattributed Proton process
         big_native_game = (80000, 6001, "native", {"SteamAppId": "4052902241"})
         self.assertEqual(
             live.select_game_candidate([big_native_game, flatpak_cp2077], focused_app=4052902241)[1],

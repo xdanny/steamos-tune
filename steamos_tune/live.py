@@ -364,8 +364,18 @@ def _candidate_matches_focused_app(env, focused_app):
 
 # Page thresholds (assuming 4 KiB pages) for distinguishing a tiny native launcher helper
 # daemon from an actual game process when Gamescope focus matches a non-Steam shortcut.
-_TINY_NATIVE_RSS_PAGES = 32768     # ~128 MiB
+_TINY_NATIVE_RSS_PAGES = 16384      # ~64 MiB
 _PROTON_OVERRIDE_MIN_PAGES = 16384  # ~64 MiB
+_NON_STEAM_SHORTCUT_BIT = 0x80000000
+
+
+def _is_non_steam_shortcut_appid(focused_app):
+    """Return True when `focused_app` is a 32-bit non-Steam shortcut AppID (bit 31 set)."""
+    try:
+        val = int(focused_app)
+    except (TypeError, ValueError):
+        return False
+    return val >= _NON_STEAM_SHORTCUT_BIT
 
 
 def _has_steam_appid(env):
@@ -382,17 +392,21 @@ def select_game_candidate(candidates, focused_app=None):
     Choose the active game from `(rss, pid, kind, env)` candidates.
 
     Prefers candidates matching Gamescope's `focused_app` (when set and not Steam UI `769`),
-    falling back to largest RSS (tie-broken by PID). If `focused_app` only matched tiny
-    native helper process(es) (e.g. a launcher sidecar carrying a non-Steam shortcut AppID
-    while the actual Proton `.exe` runs inside a Flatpak sandbox that strips `SteamAppId`),
-    unattributed Proton `.exe` candidates with substantially larger RSS are included too.
+    falling back to largest RSS (tie-broken by PID). When `focused_app` is a non-Steam
+    shortcut (bit 31 set) and only matched tiny native launcher helper(s) while the actual
+    Proton `.exe` runs inside a Flatpak sandbox that strips Steam IDs, unattributed Proton
+    `.exe` candidates with substantially larger RSS are included too. Real Steam store
+    AppIDs (`< 0x80000000`) always honor their focused candidate directly.
     """
     if not candidates:
         return None
     focused = [c for c in candidates if _candidate_matches_focused_app(c[3], focused_app)]
     if focused:
         focused_max_rss = max(c[0] for c in focused)
-        if all(c[2] == "native" and c[0] < _TINY_NATIVE_RSS_PAGES for c in focused):
+        if (
+            _is_non_steam_shortcut_appid(focused_app)
+            and all(c[2] == "native" and c[0] < _TINY_NATIVE_RSS_PAGES for c in focused)
+        ):
             unattributed_proton = [
                 c for c in candidates
                 if c[2] == "proton"
